@@ -10,7 +10,7 @@ enum FrameInterpolator {
 
     private static let outputFPS: Double = 120
     private static let outputTimescale: CMTimeScale = 600
-    private static let upscaleFactor: CGFloat = 2.0
+    private static let upscaleFactor = 2
 
     enum Failure: LocalizedError {
         case noVideo
@@ -33,12 +33,12 @@ enum FrameInterpolator {
             case .model(let message):
                 return "Ошибка RIFE: \(message)"
             case .image(let message):
-                return "Ошибка улучшения изображения: \(message)"
+                return "Ошибка апскейла: \(message)"
             }
         }
     }
 
-    // Имя оставлено для совместимости с RecordingStore.
+    // Имя метода сохранено для совместимости с RecordingStore.
     static func interpolateTo60(
         source: URL,
         destination: URL,
@@ -53,21 +53,42 @@ enum FrameInterpolator {
         }
 
         let asset = AVURLAsset(url: readable)
-        let videoOnly = FileManager.default.temporaryDirectory
-            .appendingPathComponent("rife-upscaled-\(UUID().uuidString).mp4")
-        defer { try? FileManager.default.removeItem(at: videoOnly) }
 
-        try await renderVideo(
+        let upscaledURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("upscaled-\(UUID().uuidString).mp4")
+        defer {
+            try? FileManager.default.removeItem(at: upscaledURL)
+        }
+
+        // ЭТАП 1. Сначала полностью увеличиваем разрешение.
+        try await upscaleVideo(
             asset: asset,
-            destination: videoOnly,
-            progress: progress
+            destination: upscaledURL,
+            progress: { value in progress(value * 0.5) }
         )
 
+        // ЭТАП 2. Только после завершения этапа 1 запускаем RIFE.
+        let upscaledAsset = AVURLAsset(url: upscaledURL)
+        let interpolatedURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("interpolated-\(UUID().uuidString).mp4")
+        defer {
+            try? FileManager.default.removeItem(at: interpolatedURL)
+        }
+
+        try await interpolateVideo(
+            asset: upscaledAsset,
+            destination: interpolatedURL,
+            progress: { value in progress(0.5 + value * 0.45) }
+        )
+
+        // Звук добавляем один раз, после обоих этапов.
         try await muxAudio(
-            video: videoOnly,
+            video: interpolatedURL,
             original: asset,
             destination: destination
         )
+
+        progress(1)
     }
 
     // MARK: - Формат исходника
@@ -84,11 +105,15 @@ enum FrameInterpolator {
             && head.subdata(in: 4..<8) == Data("ftyp".utf8)
             && head.subdata(in: 8..<12) == Data("qt  ".utf8)
 
-        let ext = isMOV ? "mov" : "mp4"
-        guard url.pathExtension.lowercased() != ext else { return url }
+        let requiredExtension = isMOV ? "mov" : "mp4"
+        guard url.pathExtension.lowercased() != requiredExtension else {
+            return url
+        }
 
         let link = FileManager.default.temporaryDirectory
-            .appendingPathComponent("rife-source-\(UUID().uuidString).\(ext)")
+            .appendingPathComponent(
+                "source-\(UUID().uuidString).\(requiredExtension)"
+            )
 
         do {
             try FileManager.default.createSymbolicLink(
@@ -101,69 +126,271 @@ enum FrameInterpolator {
         }
     }
 
-    // MARK: - Увеличение и повышение резкости
+    // MARK: - Общие функции записи
 
-    private static func upscale(
-        _ source: CVPixelBuffer,
-        context: CIContext
+    private static func waitUntilReady(
+        writer: AVAssetWriter,
+        input: AVAssetWriterInput
+    ) async throws {
+        while !input.isReadyForMoreMediaData {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+
+            if writer.status == .failed {
+                throw Failure.writer(
+                    writer.error?.localizedDescription ?? "Ошибка кодировщика."
+                )
+            }
+
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+    }
+
+    private static func makePixelBuffer(
+        pool: CVPixelBufferPool?
     ) throws -> CVPixelBuffer {
+        guard let pool else {
+            throw Failure.image("Не создан пул видеобуферов.")
+        }
 
-        let sourceWidth = CVPixelBufferGetWidth(source)
-        let sourceHeight = CVPixelBufferGetHeight(source)
-        let outputWidth = sourceWidth * Int(upscaleFactor)
-        let outputHeight = sourceHeight * Int(upscaleFactor)
+        var buffer: CVPixelBuffer?
+        let status = CVPixelBufferPoolCreatePixelBuffer(
+            kCFAllocatorDefault,
+            pool,
+            &buffer
+        )
 
-        var output: CVPixelBuffer?
+        guard status == kCVReturnSuccess, let buffer else {
+            throw Failure.image(
+                "Не удалось получить буфер из пула. Код: \(status)."
+            )
+        }
+
+        return buffer
+    }
+
+    private static func makeWriter(
+        destination: URL,
+        width: Int,
+        height: Int,
+        bitrate: Int,
+        transform: CGAffineTransform
+    ) throws -> (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor) {
+
+        try? FileManager.default.removeItem(at: destination)
+
+        let writer = try AVAssetWriter(url: destination, fileType: .mp4)
+
+        let input = AVAssetWriterInput(
+            mediaType: .video,
+            outputSettings: [
+                AVVideoCodecKey: AVVideoCodecType.hevc,
+                AVVideoWidthKey: width,
+                AVVideoHeightKey: height,
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: bitrate,
+                    AVVideoExpectedSourceFrameRateKey: 120,
+                    AVVideoMaxKeyFrameIntervalKey: 120
+                ]
+            ]
+        )
+
+        input.transform = transform
+        input.mediaTimeScale = outputTimescale
+
         let attributes: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: outputWidth,
-            kCVPixelBufferHeightKey as String: outputHeight,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
             kCVPixelBufferMetalCompatibilityKey as String: true,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:]
         ]
 
-        let status = CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            outputWidth,
-            outputHeight,
-            kCVPixelFormatType_32BGRA,
-            attributes as CFDictionary,
-            &output
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: attributes
         )
 
-        guard status == kCVReturnSuccess, let output else {
-            throw Failure.image("Не удалось выделить буфер \(outputWidth)×\(outputHeight).")
+        guard writer.canAdd(input) else {
+            throw Failure.writer("Нельзя добавить видеодорожку.")
         }
 
-        let scaled = CIImage(cvPixelBuffer: source)
-            .transformed(by: CGAffineTransform(
-                scaleX: upscaleFactor,
-                y: upscaleFactor
-            ))
+        writer.add(input)
 
-        // Умеренная резкость: подчёркивает границы, не добавляя чрезмерных ореолов.
-        let sharpened = scaled.applyingFilter(
-            "CIUnsharpMask",
-            parameters: [
-                kCIInputRadiusKey: 1.4,
-                kCIInputIntensityKey: 0.55
+        guard writer.startWriting() else {
+            throw Failure.writer(
+                writer.error?.localizedDescription ?? "Не удалось запустить запись."
+            )
+        }
+
+        writer.startSession(atSourceTime: .zero)
+        return (writer, input, adaptor)
+    }
+
+    // MARK: - ЭТАП 1: апскейл 2x + резкость
+
+    private static func upscaleVideo(
+        asset: AVURLAsset,
+        destination: URL,
+        progress: @escaping (Double) -> Void
+    ) async throws {
+
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw Failure.noVideo
+        }
+
+        let transform = try await track.load(.preferredTransform)
+        let sourceRate = try await track.load(.estimatedDataRate)
+        let sourceRange = try await track.load(.timeRange)
+        let duration = max(sourceRange.duration.seconds, 0.001)
+
+        let reader = try AVAssetReader(asset: asset)
+        let readerOutput = AVAssetReaderTrackOutput(
+            track: track,
+            outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
             ]
         )
 
-        let bounds = CGRect(x: 0, y: 0, width: outputWidth, height: outputHeight)
-        context.render(
-            sharpened,
-            to: output,
-            bounds: bounds,
-            colorSpace: CGColorSpaceCreateDeviceRGB()
+        guard reader.canAdd(readerOutput) else {
+            throw Failure.reader("Не удалось создать видеовыход для апскейла.")
+        }
+
+        reader.add(readerOutput)
+
+        guard reader.startReading() else {
+            throw Failure.reader(
+                reader.error?.localizedDescription ?? "Не удалось начать чтение."
+            )
+        }
+
+        guard let metalDevice = MTLCreateSystemDefaultDevice() else {
+            throw Failure.image("Metal GPU недоступен.")
+        }
+
+        let ciContext = CIContext(
+            mtlDevice: metalDevice,
+            options: [.cacheIntermediates: false]
         )
 
-        return output
+        var writer: AVAssetWriter?
+        var input: AVAssetWriterInput?
+        var adaptor: AVAssetWriterInputPixelBufferAdaptor?
+        var origin: Double?
+        var frameNumber = 0
+
+        while let sample = readerOutput.copyNextSampleBuffer() {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+
+            guard let sourceBuffer = CMSampleBufferGetImageBuffer(sample) else {
+                continue
+            }
+
+            let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+            if origin == nil {
+                origin = pts
+
+                let sourceWidth = CVPixelBufferGetWidth(sourceBuffer)
+                let sourceHeight = CVPixelBufferGetHeight(sourceBuffer)
+                let width = sourceWidth * upscaleFactor
+                let height = sourceHeight * upscaleFactor
+                let bitrate = Int(
+                    min(max(sourceRate * 4, 16_000_000), 80_000_000)
+                )
+
+                let output = try makeWriter(
+                    destination: destination,
+                    width: width,
+                    height: height,
+                    bitrate: bitrate,
+                    transform: transform
+                )
+
+                writer = output.0
+                input = output.1
+                adaptor = output.2
+            }
+
+            guard let writer, let input, let adaptor, let origin else {
+                throw Failure.writer("Не удалось инициализировать апскейл.")
+            }
+
+            try await waitUntilReady(writer: writer, input: input)
+
+            let sourceWidth = CVPixelBufferGetWidth(sourceBuffer)
+            let sourceHeight = CVPixelBufferGetHeight(sourceBuffer)
+            let width = sourceWidth * upscaleFactor
+            let height = sourceHeight * upscaleFactor
+
+            let poolBuffer = try makePixelBuffer(pool: adaptor.pixelBufferPool)
+
+            let scaled = CIImage(cvPixelBuffer: sourceBuffer)
+                .transformed(by: CGAffineTransform(
+                    scaleX: CGFloat(upscaleFactor),
+                    y: CGFloat(upscaleFactor)
+                ))
+
+            let sharpened = scaled.applyingFilter(
+                "CIUnsharpMask",
+                parameters: [
+                    kCIInputRadiusKey: 1.2,
+                    kCIInputIntensityKey: 0.45
+                ]
+            )
+
+            ciContext.render(
+                sharpened,
+                to: poolBuffer,
+                bounds: CGRect(x: 0, y: 0, width: width, height: height),
+                colorSpace: CGColorSpaceCreateDeviceRGB()
+            )
+
+            let relativeTime = max(0, pts - origin)
+            let presentationTime = CMTime(
+                seconds: relativeTime,
+                preferredTimescale: outputTimescale
+            )
+
+            guard adaptor.append(poolBuffer, withPresentationTime: presentationTime) else {
+                throw Failure.writer(
+                    writer.error?.localizedDescription ?? "Не удалось записать увеличенный кадр."
+                )
+            }
+
+            frameNumber += 1
+            if frameNumber % 12 == 0 {
+                progress(min(max(relativeTime / duration, 0), 1))
+            }
+        }
+
+        if reader.status == .failed {
+            throw Failure.reader(
+                reader.error?.localizedDescription ?? "Ошибка чтения при апскейле."
+            )
+        }
+
+        guard let writer, let input else {
+            throw Failure.noVideo
+        }
+
+        input.markAsFinished()
+        await writer.finishWriting()
+
+        guard writer.status == .completed else {
+            throw Failure.writer(
+                writer.error?.localizedDescription ?? "Не удалось завершить апскейл."
+            )
+        }
+
+        progress(1)
     }
 
-    // MARK: - RIFE + 2x Upscale
+    // MARK: - ЭТАП 2: RIFE до 120 FPS
 
-    private static func renderVideo(
+    private static func interpolateVideo(
         asset: AVURLAsset,
         destination: URL,
         progress: @escaping (Double) -> Void
@@ -188,162 +415,125 @@ enum FrameInterpolator {
         )
 
         guard reader.canAdd(readerOutput) else {
-            throw Failure.reader("Не удалось создать видеовыход.")
+            throw Failure.reader("Не удалось создать видеовыход для RIFE.")
         }
+
         reader.add(readerOutput)
 
-        try? FileManager.default.removeItem(at: destination)
         guard reader.startReading() else {
-            throw Failure.reader(reader.error?.localizedDescription ?? "Неизвестная ошибка.")
+            throw Failure.reader(
+                reader.error?.localizedDescription ?? "Не удалось начать чтение для RIFE."
+            )
         }
-
-        guard let metalDevice = MTLCreateSystemDefaultDevice() else {
-            throw Failure.image("Metal GPU недоступен на этом устройстве.")
-        }
-
-        let imageContext = CIContext(
-            mtlDevice: metalDevice,
-            options: [.cacheIntermediates: false]
-        )
 
         var writer: AVAssetWriter?
-        var videoInput: AVAssetWriterInput?
+        var input: AVAssetWriterInput?
         var adaptor: AVAssetWriterInputPixelBufferAdaptor?
-        var interpolator: RifeInterpolator?
+        var rife: RifeInterpolator?
         var stream: RifeStream?
 
-        var firstSourceTime: Double?
-        var previousSourceTime: Double?
-        var nextFrameIndex = 0
+        var firstPTS: Double?
+        var previousTime: Double?
+        var nextIndex = 0
         var lastFrame: CVPixelBuffer?
 
         func outputTime(_ index: Int) -> CMTime {
-            CMTime(value: CMTimeValue(index * 5), timescale: outputTimescale)
-        }
-
-        func append(_ buffer: CVPixelBuffer, at time: CMTime) async throws {
-            guard let writer, let videoInput, let adaptor else {
-                throw Failure.writer("Видеозапись не инициализирована.")
-            }
-
-            while !videoInput.isReadyForMoreMediaData {
-                if Task.isCancelled { throw CancellationError() }
-                if writer.status == .failed {
-                    throw Failure.writer(writer.error?.localizedDescription ?? "Ошибка кодировщика.")
-                }
-                try await Task.sleep(nanoseconds: 2_000_000)
-            }
-
-            guard adaptor.append(buffer, withPresentationTime: time) else {
-                throw Failure.writer(writer.error?.localizedDescription ?? "Не удалось добавить кадр.")
-            }
+            CMTime(
+                value: CMTimeValue(index * 5),
+                timescale: outputTimescale
+            )
         }
 
         while let sample = readerOutput.copyNextSampleBuffer() {
-            if Task.isCancelled { throw CancellationError() }
+            if Task.isCancelled {
+                throw CancellationError()
+            }
 
-            guard let frame = CMSampleBufferGetImageBuffer(sample) else { continue }
-            let sampleTime = CMSampleBufferGetPresentationTimeStamp(sample).seconds
-            lastFrame = frame
-
-            if writer == nil {
-                let sourceWidth = CVPixelBufferGetWidth(frame)
-                let sourceHeight = CVPixelBufferGetHeight(frame)
-                let outputWidth = sourceWidth * Int(upscaleFactor)
-                let outputHeight = sourceHeight * Int(upscaleFactor)
-
-                let bitrate = Int(min(max(sourceRate * 4, 20_000_000), 100_000_000))
-                let newWriter = try AVAssetWriter(url: destination, fileType: .mp4)
-
-                let input = AVAssetWriterInput(
-                    mediaType: .video,
-                    outputSettings: [
-                        AVVideoCodecKey: AVVideoCodecType.hevc,
-                        AVVideoWidthKey: outputWidth,
-                        AVVideoHeightKey: outputHeight,
-                        AVVideoCompressionPropertiesKey: [
-                            AVVideoAverageBitRateKey: bitrate,
-                            AVVideoExpectedSourceFrameRateKey: 120,
-                            AVVideoMaxKeyFrameIntervalKey: 120
-                        ]
-                    ]
-                )
-
-                input.transform = transform
-                input.mediaTimeScale = outputTimescale
-
-                let pixelAdaptor = AVAssetWriterInputPixelBufferAdaptor(
-                    assetWriterInput: input,
-                    sourcePixelBufferAttributes: [
-                        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                        kCVPixelBufferWidthKey as String: outputWidth,
-                        kCVPixelBufferHeightKey as String: outputHeight,
-                        kCVPixelBufferMetalCompatibilityKey as String: true,
-                        kCVPixelBufferIOSurfacePropertiesKey as String: [:]
-                    ]
-                )
-
-                guard newWriter.canAdd(input) else {
-                    throw Failure.writer("Нельзя добавить видеодорожку.")
-                }
-                newWriter.add(input)
-
-                guard newWriter.startWriting() else {
-                    throw Failure.writer(newWriter.error?.localizedDescription ?? "Ошибка запуска.")
-                }
-                newWriter.startSession(atSourceTime: .zero)
-
-                let rife = try RifeInterpolator(
-                    configuration: .bundled(qualityTier: .balanced)
-                )
-                let rifeStream = try rife.makeStream(width: sourceWidth, height: sourceHeight)
-                _ = try rifeStream.push(frame, timesteps: [])
-
-                writer = newWriter
-                videoInput = input
-                adaptor = pixelAdaptor
-                interpolator = rife
-                stream = rifeStream
-                firstSourceTime = sampleTime
-                previousSourceTime = 0
-
-                try await append(
-                    upscale(frame, context: imageContext),
-                    at: outputTime(0)
-                )
-                nextFrameIndex = 1
+            guard let frame = CMSampleBufferGetImageBuffer(sample) else {
                 continue
             }
 
-            guard let origin = firstSourceTime,
-                  let previousTime = previousSourceTime,
-                  let stream else { continue }
+            let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+            lastFrame = frame
 
-            let currentTime = sampleTime - origin
-            let gap = currentTime - previousTime
-            guard gap > 0 else { continue }
+            if writer == nil {
+                let width = CVPixelBufferGetWidth(frame)
+                let height = CVPixelBufferGetHeight(frame)
+                let bitrate = Int(
+                    min(max(sourceRate * 2, 16_000_000), 80_000_000)
+                )
 
-            struct FrameTarget {
-                let index: Int
-                let timestep: Float?
+                let output = try makeWriter(
+                    destination: destination,
+                    width: width,
+                    height: height,
+                    bitrate: bitrate,
+                    transform: transform
+                )
+
+                let model = try RifeInterpolator(
+                    configuration: .bundled(qualityTier: .balanced)
+                )
+                let rifeStream = try model.makeStream(width: width, height: height)
+                _ = try rifeStream.push(frame, timesteps: [])
+
+                writer = output.0
+                input = output.1
+                adaptor = output.2
+                rife = model
+                stream = rifeStream
+                firstPTS = pts
+                previousTime = 0
+
+                try await appendRifeFrame(
+                    frame,
+                    index: 0,
+                    writer: output.0,
+                    input: output.1,
+                    adaptor: output.2
+                )
+
+                nextIndex = 1
+                continue
             }
 
-            var targets: [FrameTarget] = []
+            guard let writer, let input, let adaptor,
+                  let origin = firstPTS,
+                  let previous = previousTime,
+                  let stream else {
+                continue
+            }
+
+            let current = pts - origin
+            let interval = current - previous
+            guard interval > 0 else {
+                continue
+            }
+
+            struct Target {
+                let index: Int
+                let needsGeneratedFrame: Bool
+            }
+
+            var targets: [Target] = []
             var timesteps: [Float] = []
 
-            while nextFrameIndex < targetFrameCount {
-                let targetTime = Double(nextFrameIndex) / outputFPS
-                if targetTime > currentTime + 0.0000001 { break }
-
-                let fraction = (targetTime - previousTime) / gap
-                if fraction >= 0.99999 {
-                    targets.append(FrameTarget(index: nextFrameIndex, timestep: nil))
-                } else if fraction > 0 {
-                    let t = Float(fraction)
-                    targets.append(FrameTarget(index: nextFrameIndex, timestep: t))
-                    timesteps.append(t)
+            while nextIndex < targetFrameCount {
+                let targetTime = Double(nextIndex) / outputFPS
+                if targetTime > current + 0.0000001 {
+                    break
                 }
-                nextFrameIndex += 1
+
+                let fraction = (targetTime - previous) / interval
+
+                if fraction >= 0.99999 {
+                    targets.append(Target(index: nextIndex, needsGeneratedFrame: false))
+                } else if fraction > 0 {
+                    targets.append(Target(index: nextIndex, needsGeneratedFrame: true))
+                    timesteps.append(Float(fraction))
+                }
+
+                nextIndex += 1
             }
 
             let generated = try stream.push(frame, timesteps: timesteps)
@@ -351,44 +541,109 @@ enum FrameInterpolator {
 
             for target in targets {
                 let outputFrame: CVPixelBuffer
-                if target.timestep == nil {
-                    outputFrame = frame
-                } else {
+
+                if target.needsGeneratedFrame {
                     guard generatedIndex < generated.count else {
-                        throw Failure.model("Модель вернула недостаточно кадров.")
+                        throw Failure.model("RIFE вернул недостаточно промежуточных кадров.")
                     }
                     outputFrame = generated[generatedIndex]
                     generatedIndex += 1
+                } else {
+                    outputFrame = frame
                 }
 
-                let enlarged = try upscale(outputFrame, context: imageContext)
-                try await append(enlarged, at: outputTime(target.index))
+                try await appendRifeFrame(
+                    outputFrame,
+                    index: target.index,
+                    writer: writer,
+                    input: input,
+                    adaptor: adaptor
+                )
             }
 
-            previousSourceTime = currentTime
-            progress(min(max(currentTime / duration, 0), 1))
+            previousTime = current
+            progress(min(max(current / duration, 0), 1))
         }
 
         if reader.status == .failed {
-            throw Failure.reader(reader.error?.localizedDescription ?? "Ошибка чтения.")
+            throw Failure.reader(
+                reader.error?.localizedDescription ?? "Ошибка чтения на этапе RIFE."
+            )
         }
 
-        guard let writer, let videoInput, let lastFrame else {
+        guard let writer, let input, let adaptor, let lastFrame else {
             throw Failure.noVideo
         }
 
-        while nextFrameIndex < targetFrameCount {
-            let enlarged = try upscale(lastFrame, context: imageContext)
-            try await append(enlarged, at: outputTime(nextFrameIndex))
-            nextFrameIndex += 1
+        while nextIndex < targetFrameCount {
+            try await appendRifeFrame(
+                lastFrame,
+                index: nextIndex,
+                writer: writer,
+                input: input,
+                adaptor: adaptor
+            )
+            nextIndex += 1
         }
 
-        progress(1)
-        videoInput.markAsFinished()
+        input.markAsFinished()
         await writer.finishWriting()
 
         guard writer.status == .completed else {
-            throw Failure.writer(writer.error?.localizedDescription ?? "Не удалось завершить видео.")
+            throw Failure.writer(
+                writer.error?.localizedDescription ?? "Не удалось завершить RIFE."
+            )
+        }
+
+        progress(1)
+    }
+
+    private static func appendRifeFrame(
+        _ frame: CVPixelBuffer,
+        index: Int,
+        writer: AVAssetWriter,
+        input: AVAssetWriterInput,
+        adaptor: AVAssetWriterInputPixelBufferAdaptor
+    ) async throws {
+
+        try await waitUntilReady(writer: writer, input: input)
+
+        let output = try makePixelBuffer(pool: adaptor.pixelBufferPool)
+        let width = CVPixelBufferGetWidth(frame)
+        let height = CVPixelBufferGetHeight(frame)
+
+        CVPixelBufferLockBaseAddress(frame, .readOnly)
+        CVPixelBufferLockBaseAddress(output, [])
+
+        defer {
+            CVPixelBufferUnlockBaseAddress(output, [])
+            CVPixelBufferUnlockBaseAddress(frame, .readOnly)
+        }
+
+        guard let sourceBase = CVPixelBufferGetBaseAddress(frame),
+              let destinationBase = CVPixelBufferGetBaseAddress(output) else {
+            throw Failure.image("Не удалось получить адрес видеобуфера.")
+        }
+
+        let sourceBytesPerRow = CVPixelBufferGetBytesPerRow(frame)
+        let destinationBytesPerRow = CVPixelBufferGetBytesPerRow(output)
+        let bytesToCopy = min(sourceBytesPerRow, destinationBytesPerRow)
+
+        for row in 0..<height {
+            memcpy(
+                destinationBase.advanced(by: row * destinationBytesPerRow),
+                sourceBase.advanced(by: row * sourceBytesPerRow),
+                bytesToCopy
+            )
+        }
+
+        guard adaptor.append(output, withPresentationTime: CMTime(
+            value: CMTimeValue(index * 5),
+            timescale: outputTimescale
+        )) else {
+            throw Failure.writer(
+                writer.error?.localizedDescription ?? "Не удалось записать кадр RIFE."
+            )
         }
     }
 
@@ -401,15 +656,18 @@ enum FrameInterpolator {
     ) async throws {
 
         let videoAsset = AVURLAsset(url: video)
+
         guard let videoTrack = try await videoAsset.loadTracks(withMediaType: .video).first else {
             throw Failure.noVideo
         }
+
         guard let sourceVideoTrack = try await original.loadTracks(withMediaType: .video).first else {
             throw Failure.noVideo
         }
 
         let sourceVideoRange = try await sourceVideoTrack.load(.timeRange)
         let outputVideoRange = try await videoTrack.load(.timeRange)
+
         let composition = AVMutableComposition()
 
         guard let compositionVideo = composition.addMutableTrack(
@@ -419,7 +677,11 @@ enum FrameInterpolator {
             throw Failure.export("Не удалось создать видеодорожку.")
         }
 
-        try compositionVideo.insertTimeRange(outputVideoRange, of: videoTrack, at: .zero)
+        try compositionVideo.insertTimeRange(
+            outputVideoRange,
+            of: videoTrack,
+            at: .zero
+        )
         compositionVideo.preferredTransform = try await videoTrack.load(.preferredTransform)
 
         let sourceStart = sourceVideoRange.start
@@ -434,7 +696,9 @@ enum FrameInterpolator {
             let overlapEnd = CMTimeCompare(audioEnd, sourceEnd) < 0
                 ? audioEnd : sourceEnd
 
-            guard CMTimeCompare(overlapEnd, overlapStart) > 0 else { continue }
+            guard CMTimeCompare(overlapEnd, overlapStart) > 0 else {
+                continue
+            }
 
             let clippedRange = CMTimeRange(
                 start: overlapStart,
@@ -444,7 +708,9 @@ enum FrameInterpolator {
             guard let compositionAudio = composition.addMutableTrack(
                 withMediaType: .audio,
                 preferredTrackID: kCMPersistentTrackID_Invalid
-            ) else { continue }
+            ) else {
+                continue
+            }
 
             try compositionAudio.insertTimeRange(
                 clippedRange,
@@ -465,14 +731,17 @@ enum FrameInterpolator {
         session.outputFileType = .mp4
         session.shouldOptimizeForNetworkUse = true
 
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        await withCheckedContinuation {
+            (continuation: CheckedContinuation<Void, Never>) in
             session.exportAsynchronously {
                 continuation.resume()
             }
         }
 
         guard session.status == .completed else {
-            throw Failure.export(session.error?.localizedDescription ?? "Ошибка экспорта.")
+            throw Failure.export(
+                session.error?.localizedDescription ?? "Ошибка экспорта."
+            )
         }
     }
 }
