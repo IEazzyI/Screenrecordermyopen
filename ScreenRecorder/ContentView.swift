@@ -90,7 +90,7 @@ private struct PlayerSheet: View {
             .navigationTitle(recording.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     Button("Закрыть") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .bottomBar) {
