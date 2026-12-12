@@ -6,7 +6,7 @@ import RifeMetal
 enum FrameInterpolator {
 
     private static let outputFPS: Double = 120
-    private static let outputTimescale: CMTimeScale = 120
+    private static let outputTimescale: CMTimeScale = 600
 
     enum Failure: LocalizedError {
         case noVideo
@@ -166,10 +166,11 @@ enum FrameInterpolator {
         var nextFrameIndex = 0
         var lastFrame: CVPixelBuffer?
 
+        // 600 ticks per second; each 120-FPS frame is exactly 5 ticks.
         func outputTime(_ index: Int) -> CMTime {
             CMTime(
-                value: CMTimeValue(index),
-                timescale: outputTimescale
+                value: CMTimeValue(index * 5),
+                timescale: 600
             )
         }
 
@@ -257,7 +258,7 @@ enum FrameInterpolator {
                 )
 
                 input.transform = transform
-                input.mediaTimeScale = outputTimescale
+                input.mediaTimeScale = 600
 
                 let pixelAdaptor = AVAssetWriterInputPixelBufferAdaptor(
                     assetWriterInput: input,
