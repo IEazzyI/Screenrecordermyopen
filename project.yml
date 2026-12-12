@@ -1,0 +1,68 @@
+name: ScreenRecorder
+
+options:
+  bundleIdPrefix: com.ieazzyi
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    # Впиши свой Team ID (Xcode -> Settings -> Accounts) или выбери команду в Xcode после генерации
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+
+targets:
+  ScreenRecorder:
+    type: application
+    platform: iOS
+    sources:
+      - ScreenRecorder
+      - Shared
+    dependencies:
+      - target: BroadcastExtension
+    entitlements:
+      path: ScreenRecorder/ScreenRecorder.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.ieazzyi.screenrecorder
+    info:
+      path: ScreenRecorder/Info.plist
+      properties:
+        CFBundleDisplayName: Screen Recorder
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSPhotoLibraryAddUsageDescription: Приложение сохраняет записи экрана в вашу медиатеку.
+        NSMicrophoneUsageDescription: Микрофон нужен, чтобы записывать ваш голос вместе с экраном.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ieazzyi.screenrecorder
+        TARGETED_DEVICE_FAMILY: "1"
+
+  BroadcastExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - BroadcastExtension
+      - Shared
+    entitlements:
+      path: BroadcastExtension/BroadcastExtension.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.ieazzyi.screenrecorder
+    info:
+      path: BroadcastExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Screen Recorder
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
+          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ieazzyi.screenrecorder.broadcast
+        TARGETED_DEVICE_FAMILY: "1"

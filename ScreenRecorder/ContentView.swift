@@ -1,0 +1,117 @@
+import SwiftUI
+import AVKit
+
+struct ContentView: View {
+    @EnvironmentObject private var store: RecordingStore
+    @Environment(\.scenePhase) private var scenePhase
+
+    @State private var trigger = PickerTrigger()
+    @State private var selected: Recording?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button {
+                        trigger.fire()
+                    } label: {
+                        Label("Начать запись экрана", systemImage: "record.circle")
+                            .font(.headline)
+                            .foregroundStyle(.red)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .background(BroadcastPickerHost(trigger: trigger).frame(width: 1, height: 1).allowsHitTesting(false))
+                } footer: {
+                    Text("Выбери «Screen Recorder», при желании включи микрофон и нажми «Начать трансляцию». Остановить запись можно красной полоской в статус-баре или в Пункте управления.")
+                }
+
+                Section("Записи") {
+                    if store.recordings.isEmpty {
+                        Text("Пока пусто")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(store.recordings) { recording in
+                        Button { selected = recording } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(recording.name).foregroundStyle(.primary)
+                                Text("\(recording.date.formatted(date: .abbreviated, time: .shortened)) · \(Self.sizeText(recording.size))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) { store.delete(recording) } label: {
+                                Label("Удалить", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Screen Recorder")
+            .sheet(item: $selected) { recording in
+                PlayerSheet(recording: recording)
+                    .environmentObject(store)
+            }
+            .alert("", isPresented: Binding(
+                get: { store.message != nil },
+                set: { if !$0 { store.message = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(store.message ?? "")
+            }
+        }
+        .onAppear { store.refresh() }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { store.refresh() }
+        }
+    }
+
+    private static func sizeText(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
+private struct PlayerSheet: View {
+    let recording: Recording
+    @EnvironmentObject private var store: RecordingStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        NavigationStack {
+            VStack {
+                if let player {
+                    VideoPlayer(player: player)
+                } else {
+                    ProgressView()
+                }
+            }
+            .navigationTitle(recording.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Закрыть") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .bottomBar) {
+                    ShareLink(item: recording.url)
+                    Spacer()
+                    Button {
+                        Task { await store.saveToPhotos(recording) }
+                    } label: {
+                        Label("В «Фото»", systemImage: "square.and.arrow.down")
+                    }
+                    Spacer()
+                    Button(role: .destructive) {
+                        store.delete(recording)
+                        dismiss()
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                }
+            }
+        }
+        .onAppear { player = AVPlayer(url: recording.url) }
+        .onDisappear { player?.pause() }
+    }
+}

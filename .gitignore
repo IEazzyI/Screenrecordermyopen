@@ -1,0 +1,19 @@
+# Xcode
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+DerivedData/
+build/
+*.ipa
+*.dSYM.zip
+
+# Генерируется XcodeGen из project.yml
+**/Info.plist
+**/*.entitlements
+
+# macOS
+.DS_Store
+
+# Swift Package Manager
+.build/
+.swiftpm/
