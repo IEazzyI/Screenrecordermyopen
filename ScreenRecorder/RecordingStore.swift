@@ -145,7 +145,7 @@ final class RecordingStore: ObservableObject {
         }
 
         Task {
-            let temp = url.deletingPathExtension().appendingPathExtension("processing")
+            let temp = fm.temporaryDirectory.appendingPathComponent("out-\(UUID().uuidString).mp4")
             do {
                 try? fm.removeItem(at: temp)
                 try await Task.detached(priority: .userInitiated) {

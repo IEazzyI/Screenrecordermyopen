@@ -23,13 +23,39 @@ enum FrameInterpolator {
 
     /// Создаёт в `destination` копию записи, где между кадрами с интервалом ~1/30 с добавлены промежуточные.
     static func interpolateTo60(source: URL, destination: URL, progress: @escaping (Double) -> Void) async throws {
-        let asset = AVURLAsset(url: source)
-        let videoOnly = destination.deletingLastPathComponent()
-            .appendingPathComponent("video-\(UUID().uuidString).vtmp")
+        let readable = readableURL(for: source)
+        defer { if readable != source { try? FileManager.default.removeItem(at: readable) } }
+
+        let asset = AVURLAsset(url: readable)
+        // AVFoundation определяет формат по расширению, поэтому промежуточный файл обязан быть .mp4.
+        let videoOnly = FileManager.default.temporaryDirectory
+            .appendingPathComponent("video-\(UUID().uuidString).mp4")
         defer { try? FileManager.default.removeItem(at: videoOnly) }
 
         try await renderVideo(asset: asset, to: videoOnly, progress: progress)
         try await mux(video: videoOnly, audioFrom: asset, to: destination)
+    }
+
+    /// Если расширение файла не совпадает с настоящим контейнером (видео из «Фото» — .mov, а названо .mp4),
+    /// AVFoundation не откроет его («Cannot Open»). Тогда читаем через ссылку с правильным расширением.
+    private static func readableURL(for url: URL) -> URL {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return url }
+        let head = (try? handle.read(upToCount: 12)) ?? Data()
+        try? handle.close()
+
+        let isQuickTime = head.count == 12
+            && head.subdata(in: 4..<8) == Data("ftyp".utf8)
+            && head.subdata(in: 8..<12) == Data("qt  ".utf8)
+        let ext = isQuickTime ? "mov" : "mp4"
+        guard url.pathExtension.lowercased() != ext else { return url }
+
+        let link = FileManager.default.temporaryDirectory.appendingPathComponent("src-\(UUID().uuidString).\(ext)")
+        do {
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: url)
+            return link
+        } catch {
+            return url
+        }
     }
 
     // MARK: - Видео
