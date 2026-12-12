@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import PhotosUI
 
 struct ContentView: View {
     @EnvironmentObject private var store: RecordingStore
@@ -8,6 +9,7 @@ struct ContentView: View {
 
     @State private var trigger = PickerTrigger()
     @State private var selected: Recording?
+    @State private var pickedItem: PhotosPickerItem?
 
     var body: some View {
         NavigationStack {
@@ -46,11 +48,14 @@ struct ContentView: View {
                     Text("Применяются к следующей записи. Достройка добавляет между кадрами смесь соседних, поэтому на быстром движении возможен лёгкий «призрак». Качество не станет выше настоящих 60 FPS.")
                 }
 
-                if Shared.recordingsDirectory == nil {
+                if !Shared.hasGroup {
                     Section {
                         Text(Shared.diagnostics)
                             .font(.footnote)
                             .foregroundStyle(.orange)
+                        PhotosPicker(selection: $pickedItem, matching: .videos) {
+                            Label("Достроить видео из «Фото» до 60 FPS", systemImage: "wand.and.stars")
+                        }
                     }
                 }
 
@@ -105,7 +110,24 @@ struct ContentView: View {
                 Text(store.message ?? "")
             }
         }
-        .onAppear { store.refresh() }
+        .onAppear {
+            store.refresh()
+            // Без общей папки расширение пишет прямо в «Фото», поэтому просим доступ заранее.
+            if !Shared.hasGroup {
+                PHPhotoLibrary.requestAuthorization(for: .addOnly) { _ in }
+            }
+        }
+        .onChange(of: pickedItem) { item in
+            guard let item else { return }
+            Task {
+                if let video = try? await item.loadTransferable(type: PickedVideo.self) {
+                    store.importVideo(video.url)
+                } else {
+                    store.message = "Не удалось загрузить видео из «Фото»."
+                }
+                pickedItem = nil
+            }
+        }
         .onChange(of: scenePhase) { phase in
             if phase == .active { store.refresh() }
         }

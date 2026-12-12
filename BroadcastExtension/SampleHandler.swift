@@ -1,15 +1,18 @@
 import ReplayKit
 import AVFoundation
+import Photos
 
-/// Расширение записи экрана: получает кадры и звук от системы и пишет их в MP4
-/// в общую папку App Group. Лимит памяти расширения ~50 МБ, поэтому пишем потоком на диск.
+/// Расширение записи экрана: получает кадры и звук от системы и пишет их в MP4.
+/// Если есть общая папка App Group, файл кладётся туда; иначе сохраняется прямо в «Фото».
+/// Лимит памяти расширения ~50 МБ, поэтому пишем потоком на диск.
 final class SampleHandler: RPBroadcastSampleHandler {
 
-    private enum SampleError: LocalizedError {
-        case noContainer
-        var errorDescription: String? { Shared.diagnostics }
+    /// Система показывает только NSError с локализованным описанием, поэтому ошибки отдаём так.
+    private static func failure(_ message: String) -> NSError {
+        NSError(domain: "ScreenRecorder", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
+    private var savesToPhotos = false
     private var settings = RecordingSettings()
 
     private var writer: AVAssetWriter?
@@ -22,14 +25,33 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var finalURL: URL?
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
-        guard let temp = Shared.tempDirectory, let finalDir = Shared.recordingsDirectory else {
-            finishBroadcastWithError(SampleError.noContainer)
-            return
-        }
         settings = RecordingSettings.load()
         let name = "Recording-\(Self.timestamp()).mp4"
-        tempURL = temp.appendingPathComponent(name)
-        finalURL = finalDir.appendingPathComponent(name)
+
+        if let temp = Shared.tempDirectory, let finalDir = Shared.recordingsDirectory {
+            tempURL = temp.appendingPathComponent(name)
+            finalURL = finalDir.appendingPathComponent(name)
+            return
+        }
+
+        // Общей папки нет (сертификат без App Groups): сохраняем в «Фото».
+        savesToPhotos = true
+        var status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        if status == .notDetermined {
+            let answered = DispatchSemaphore(value: 0)
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { newStatus in
+                status = newStatus
+                answered.signal()
+            }
+            _ = answered.wait(timeout: .now() + 20)
+        }
+        guard status == .authorized || status == .limited else {
+            finishBroadcastWithError(Self.failure(
+                "Нет доступа к «Фото» (статус \(status.rawValue)). Открой Настройки → Screen Recorder → Фото и разреши добавление, затем начни запись снова."
+            ))
+            return
+        }
+        tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(name)
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
@@ -65,7 +87,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func broadcastFinished() {
-        guard let writer, let tempURL, let finalURL else { return }
+        guard let writer, let tempURL else { return }
 
         videoInput?.markAsFinished()
         appAudioInput?.markAsFinished()
@@ -81,6 +103,20 @@ final class SampleHandler: RPBroadcastSampleHandler {
             try? FileManager.default.removeItem(at: tempURL)
             return
         }
+
+        if savesToPhotos {
+            let saved = DispatchSemaphore(value: 0)
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: tempURL)
+            }, completionHandler: { _, _ in
+                try? FileManager.default.removeItem(at: tempURL)
+                saved.signal()
+            })
+            _ = saved.wait(timeout: .now() + 25)
+            return
+        }
+
+        guard let finalURL else { return }
 
         // Сначала метаданные, потом сам файл: приложение ищет только .mp4.
         let meta = RecordingMeta(fps: settings.fps, interpolateTo60: settings.interpolateTo60 && settings.fps < 60)

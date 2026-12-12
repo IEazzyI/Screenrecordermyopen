@@ -44,6 +44,21 @@ final class RecordingStore: ObservableObject {
         load()
     }
 
+    /// Добавляет видео (например, выбранное из «Фото») в список и ставит его на достройку до 60 FPS.
+    func importVideo(_ source: URL) {
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let destination = documents.appendingPathComponent("Imported-\(stamp).mp4")
+        do {
+            try fm.moveItem(at: source, to: destination)
+            let meta = RecordingMeta(fps: 30, interpolateTo60: true)
+            try JSONEncoder().encode(meta).write(to: metaURL(for: destination), options: .atomic)
+        } catch {
+            message = "Не удалось добавить видео: \(error.localizedDescription)"
+            return
+        }
+        refresh()
+    }
+
     /// Ручной запуск достройки до 60 FPS.
     func interpolate(_ recording: Recording) {
         enqueue(recording.url)

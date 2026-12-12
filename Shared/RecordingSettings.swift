@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Настройки записи. Приложение сохраняет их в общую папку, расширение читает при старте трансляции.
 struct RecordingSettings: Codable, Equatable {
@@ -39,18 +42,35 @@ struct RecordingSettings: Codable, Equatable {
 
     // MARK: - Хранение
 
+    /// Без App Group пробуем передать настройки через именованный буфер обмена (может не сработать).
+    private static let pasteboardName = "com.ieazzyi.screenrecorder.settings"
+
     static func load() -> RecordingSettings {
-        guard let url = Shared.settingsURL,
-              let data = try? Data(contentsOf: url),
-              let settings = try? JSONDecoder().decode(RecordingSettings.self, from: data) else {
+        var data: Data?
+        if let url = Shared.settingsURL {
+            data = try? Data(contentsOf: url)
+        }
+        #if canImport(UIKit)
+        if data == nil {
+            data = UIPasteboard(name: UIPasteboard.Name(pasteboardName), create: false)?.string?.data(using: .utf8)
+        }
+        #endif
+        guard let data, let settings = try? JSONDecoder().decode(RecordingSettings.self, from: data) else {
             return RecordingSettings()
         }
         return settings
     }
 
     func save() {
-        guard let url = Shared.settingsURL, let data = try? JSONEncoder().encode(self) else { return }
-        try? data.write(to: url, options: .atomic)
+        guard let data = try? JSONEncoder().encode(self) else { return }
+        if let url = Shared.settingsURL {
+            try? data.write(to: url, options: .atomic)
+        }
+        #if canImport(UIKit)
+        if Shared.settingsURL == nil, let text = String(data: data, encoding: .utf8) {
+            UIPasteboard(name: UIPasteboard.Name(Self.pasteboardName), create: true)?.string = text
+        }
+        #endif
     }
 }
 

@@ -58,6 +58,7 @@ targets:
       path: BroadcastExtension/Info.plist
       properties:
         CFBundleDisplayName: Screen Recorder
+        NSPhotoLibraryAddUsageDescription: Расширение сохраняет запись экрана в вашу медиатеку.
         NSExtension:
           NSExtensionPointIdentifier: com.apple.broadcast-services-upload
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
