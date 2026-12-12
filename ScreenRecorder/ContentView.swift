@@ -3,6 +3,7 @@ import AVKit
 
 struct ContentView: View {
     @EnvironmentObject private var store: RecordingStore
+    @EnvironmentObject private var settingsStore: SettingsStore
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var trigger = PickerTrigger()
@@ -25,6 +26,26 @@ struct ContentView: View {
                     Text("Выбери «Screen Recorder», при желании включи микрофон и нажми «Начать трансляцию». Остановить запись можно красной полоской в статус-баре или в Пункте управления.")
                 }
 
+                Section {
+                    Picker("Разрешение", selection: $settingsStore.settings.resolution) {
+                        ForEach(RecordingSettings.Resolution.allCases) { Text($0.title).tag($0) }
+                    }
+                    Picker("Битрейт", selection: $settingsStore.settings.bitrateMbps) {
+                        ForEach(RecordingSettings.bitrateOptions, id: \.self) { value in
+                            Text(value == 0 ? "Авто" : "\(value) Мбит/с").tag(value)
+                        }
+                    }
+                    Picker("Частота кадров", selection: $settingsStore.settings.fps) {
+                        ForEach(RecordingSettings.fpsOptions, id: \.self) { Text("\($0) FPS").tag($0) }
+                    }
+                    Toggle("Достроить до 60 FPS после записи", isOn: $settingsStore.settings.interpolateTo60)
+                        .disabled(settingsStore.settings.fps >= 60)
+                } header: {
+                    Text("Настройки записи")
+                } footer: {
+                    Text("Применяются к следующей записи. Достройка добавляет между кадрами смесь соседних, поэтому на быстром движении возможен лёгкий «призрак». Качество не станет выше настоящих 60 FPS.")
+                }
+
                 if Shared.recordingsDirectory == nil {
                     Section {
                         Text(Shared.diagnostics)
@@ -42,9 +63,24 @@ struct ContentView: View {
                         Button { selected = recording } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(recording.name).foregroundStyle(.primary)
-                                Text("\(recording.date.formatted(date: .abbreviated, time: .shortened)) · \(Self.sizeText(recording.size))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                if let value = store.progress[recording.url] {
+                                    ProgressView(value: value)
+                                    Text("Достраиваю до 60 FPS… \(Int(value * 100))%")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text("\(recording.date.formatted(date: .abbreviated, time: .shortened)) · \(Self.sizeText(recording.size))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .disabled(store.progress[recording.url] != nil)
+                        .contextMenu {
+                            Button {
+                                store.interpolate(recording)
+                            } label: {
+                                Label("Достроить до 60 FPS", systemImage: "wand.and.stars")
                             }
                         }
                         .swipeActions {

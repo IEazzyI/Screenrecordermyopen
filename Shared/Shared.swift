@@ -45,6 +45,9 @@ enum Shared {
     /// Файлы, которые пишутся прямо сейчас (приложение их не трогает).
     static var tempDirectory: URL? { directory(named: "Temp") }
 
+    /// Файл настроек записи в общей папке.
+    static var settingsURL: URL? { resolved?.url.appendingPathComponent("settings.json") }
+
     private static func directory(named name: String) -> URL? {
         guard let url = resolved?.url.appendingPathComponent(name, isDirectory: true) else { return nil }
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

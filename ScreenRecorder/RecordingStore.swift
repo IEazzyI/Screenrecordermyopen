@@ -1,5 +1,6 @@
 import Foundation
 import Photos
+import UIKit
 
 struct Recording: Identifiable, Hashable {
     let url: URL
@@ -9,24 +10,43 @@ struct Recording: Identifiable, Hashable {
     var name: String { url.deletingPathExtension().lastPathComponent }
 }
 
+/// Настройки записи: хранятся в общей папке, чтобы их видело расширение.
+@MainActor
+final class SettingsStore: ObservableObject {
+    @Published var settings = RecordingSettings.load() {
+        didSet { settings.save() }
+    }
+}
+
 /// Забирает готовые записи из общей папки расширения в Documents приложения
-/// (они видны в приложении «Файлы») и управляет ими.
+/// (они видны в приложении «Файлы»), достраивает кадры до 60 FPS и управляет файлами.
 @MainActor
 final class RecordingStore: ObservableObject {
     @Published private(set) var recordings: [Recording] = []
+    /// Прогресс достройки кадров по файлам (0...1).
+    @Published private(set) var progress: [URL: Double] = [:]
     @Published var message: String?
 
     private let fm = FileManager.default
+    private var queue: [URL] = []
+    private var isProcessing = false
     private var documents: URL { fm.urls(for: .documentDirectory, in: .userDomainMask)[0] }
 
     func refresh() {
         importPending()
         load()
+        enqueuePending()
     }
 
     func delete(_ recording: Recording) {
         try? fm.removeItem(at: recording.url)
+        try? fm.removeItem(at: metaURL(for: recording.url))
         load()
+    }
+
+    /// Ручной запуск достройки до 60 FPS.
+    func interpolate(_ recording: Recording) {
+        enqueue(recording.url)
     }
 
     func saveToPhotos(_ recording: Recording) async {
@@ -45,7 +65,7 @@ final class RecordingStore: ObservableObject {
         }
     }
 
-    // MARK: - Private
+    // MARK: - Импорт
 
     private func importPending() {
         guard let pending = Shared.recordingsDirectory,
@@ -53,6 +73,11 @@ final class RecordingStore: ObservableObject {
         for file in files where file.pathExtension.lowercased() == "mp4" {
             let destination = documents.appendingPathComponent(file.lastPathComponent)
             try? fm.moveItem(at: file, to: destination)
+
+            let meta = metaURL(for: file)
+            if fm.fileExists(atPath: meta.path) {
+                try? fm.moveItem(at: meta, to: metaURL(for: destination))
+            }
         }
     }
 
@@ -70,5 +95,63 @@ final class RecordingStore: ObservableObject {
                 )
             }
             .sorted { $0.date > $1.date }
+    }
+
+    // MARK: - Достройка кадров
+
+    private func metaURL(for video: URL) -> URL {
+        video.deletingPathExtension().appendingPathExtension("json")
+    }
+
+    private func enqueuePending() {
+        for recording in recordings {
+            guard let data = try? Data(contentsOf: metaURL(for: recording.url)),
+                  let meta = try? JSONDecoder().decode(RecordingMeta.self, from: data),
+                  meta.interpolateTo60 else { continue }
+            enqueue(recording.url)
+        }
+    }
+
+    private func enqueue(_ url: URL) {
+        guard progress[url] == nil else { return }
+        queue.append(url)
+        progress[url] = 0
+        processNext()
+    }
+
+    private func processNext() {
+        guard !isProcessing, let url = queue.first else { return }
+        isProcessing = true
+
+        // Даём системе чуть времени, если пользователь свернёт приложение.
+        var background = UIBackgroundTaskIdentifier.invalid
+        background = UIApplication.shared.beginBackgroundTask {
+            UIApplication.shared.endBackgroundTask(background)
+        }
+
+        Task {
+            let temp = url.deletingPathExtension().appendingPathExtension("processing")
+            do {
+                try? fm.removeItem(at: temp)
+                try await Task.detached(priority: .userInitiated) {
+                    try await FrameInterpolator.interpolateTo60(source: url, destination: temp) { value in
+                        Task { @MainActor in self.progress[url] = value }
+                    }
+                }.value
+                _ = try fm.replaceItemAt(url, withItemAt: temp)
+            } catch {
+                try? fm.removeItem(at: temp)
+                message = "Не удалось достроить кадры: \(error.localizedDescription)"
+            }
+            // В любом случае убираем метку, чтобы не пытаться снова при каждом запуске.
+            try? fm.removeItem(at: metaURL(for: url))
+
+            progress[url] = nil
+            queue.removeFirst()
+            isProcessing = false
+            if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
+            load()
+            processNext()
+        }
     }
 }
