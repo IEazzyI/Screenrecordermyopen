@@ -7,9 +7,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private enum SampleError: LocalizedError {
         case noContainer
-        var errorDescription: String? {
-            "Нет доступа к общей папке App Group. Проверь, что группа включена для приложения и расширения."
-        }
+        var errorDescription: String? { Shared.diagnostics }
     }
 
     private var writer: AVAssetWriter?

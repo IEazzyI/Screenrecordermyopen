@@ -25,6 +25,14 @@ struct ContentView: View {
                     Text("Выбери «Screen Recorder», при желании включи микрофон и нажми «Начать трансляцию». Остановить запись можно красной полоской в статус-баре или в Пункте управления.")
                 }
 
+                if Shared.recordingsDirectory == nil {
+                    Section {
+                        Text(Shared.diagnostics)
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                }
+
                 Section("Записи") {
                     if store.recordings.isEmpty {
                         Text("Пока пусто")
