@@ -1,3 +1,4 @@
+
 name: ScreenRecorder
 
 options:
@@ -6,10 +7,14 @@ options:
     iOS: "16.0"
   createIntermediateGroups: true
 
+packages:
+  RifeMetal:
+    url: https://github.com/cinemore/rife-metal.git
+    from: 0.1.8
+
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    # Впиши свой Team ID (Xcode -> Settings -> Accounts) или выбери команду в Xcode после генерации
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
 
@@ -22,6 +27,8 @@ targets:
       - Shared
     dependencies:
       - target: BroadcastExtension
+      - package: RifeMetal
+        product: RifeMetal
     entitlements:
       path: ScreenRecorder/ScreenRecorder.entitlements
       properties:
