@@ -1,13 +1,15 @@
 
 import AVFoundation
 import CoreImage
+import CoreVideo
 
-/// Приводит запись к ровным 120 FPS при любой исходной частоте.
+/// Приводит видео к временной сетке 120 FPS.
 /// Промежуточные кадры создаются смешиванием соседних кадров.
 enum FrameInterpolator {
 
     private static let holdThreshold = 0.35
     private static let outputFPS = 120.0
+    private static let outputTimescale: CMTimeScale = 120
 
     enum Failure: LocalizedError {
         case noVideo
@@ -17,14 +19,19 @@ enum FrameInterpolator {
 
         var errorDescription: String? {
             switch self {
-            case .noVideo: return "В файле нет видеодорожки."
-            case .reader(let m): return "Не удалось прочитать видео: \(m)"
-            case .writer(let m): return "Не удалось записать видео: \(m)"
-            case .export(let m): return "Не удалось собрать файл со звуком: \(m)"
+            case .noVideo:
+                return "В файле нет видеодорожки."
+            case .reader(let message):
+                return "Не удалось прочитать видео: \(message)"
+            case .writer(let message):
+                return "Не удалось записать видео: \(message)"
+            case .export(let message):
+                return "Не удалось собрать файл со звуком: \(message)"
             }
         }
     }
 
+    // Имя оставлено для совместимости с RecordingStore.
     static func interpolateTo60(
         source: URL,
         destination: URL,
@@ -32,6 +39,7 @@ enum FrameInterpolator {
     ) async throws {
 
         let readable = readableURL(for: source)
+
         defer {
             if readable != source {
                 try? FileManager.default.removeItem(at: readable)
@@ -111,17 +119,18 @@ enum FrameInterpolator {
         let size = try await track.load(.naturalSize)
         let transform = try await track.load(.preferredTransform)
         let sourceRate = try await track.load(.estimatedDataRate)
+        let sourceTimeRange = try await track.load(.timeRange)
 
         let duration = max(
             try await asset.load(.duration).seconds,
             0.001
         )
 
-        let width = Int(size.width)
-        let height = Int(size.height)
+        let width = max(2, Int(abs(size.width)))
+        let height = max(2, Int(abs(size.height)))
 
         let bitrate = Int(
-            min(max(sourceRate * 2, 6_000_000), 60_000_000)
+            min(max(sourceRate * 2, 8_000_000), 80_000_000)
         )
 
         let reader = try AVAssetReader(asset: asset)
@@ -155,12 +164,16 @@ enum FrameInterpolator {
                 AVVideoHeightKey: height,
                 AVVideoCompressionPropertiesKey: [
                     AVVideoAverageBitRateKey: bitrate,
-                    AVVideoExpectedSourceFrameRateKey: 120
+                    AVVideoExpectedSourceFrameRateKey: 120,
+                    AVVideoMaxKeyFrameIntervalKey: 120
                 ]
             ]
         )
 
         input.transform = transform
+
+        // ВАЖНО: временная шкала дорожки должна поддерживать 120 FPS.
+        input.mediaTimeScale = outputTimescale
 
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: input,
@@ -180,13 +193,13 @@ enum FrameInterpolator {
 
         guard reader.startReading() else {
             throw Failure.reader(
-                reader.error?.localizedDescription ?? "?"
+                reader.error?.localizedDescription ?? "неизвестная ошибка"
             )
         }
 
         guard writer.startWriting() else {
             throw Failure.writer(
-                writer.error?.localizedDescription ?? "?"
+                writer.error?.localizedDescription ?? "неизвестная ошибка"
             )
         }
 
@@ -194,19 +207,18 @@ enum FrameInterpolator {
 
         let step = 1.0 / outputFPS
 
-        var startTime = CMTime.zero
-        var origin = 0.0
+        // Выходная временная шкала начинается с нуля.
+        let origin = sourceTimeRange.start.seconds
+        let targetFrameCount = Int(ceil(duration * outputFPS))
+
         var index = 0
 
         var previous: (buffer: CVPixelBuffer, time: Double)?
 
-        func outputTime(_ i: Int) -> CMTime {
-            CMTimeAdd(
-                startTime,
-                CMTime(
-                    value: CMTimeValue(i),
-                    timescale: 120
-                )
+        func outputTime(_ frameIndex: Int) -> CMTime {
+            CMTime(
+                value: CMTimeValue(frameIndex),
+                timescale: outputTimescale
             )
         }
 
@@ -219,7 +231,13 @@ enum FrameInterpolator {
 
                 if writer.status == .failed {
                     throw Failure.writer(
-                        writer.error?.localizedDescription ?? "?"
+                        writer.error?.localizedDescription ?? "ошибка записи"
+                    )
+                }
+
+                if reader.status == .failed {
+                    throw Failure.reader(
+                        reader.error?.localizedDescription ?? "ошибка чтения"
                     )
                 }
 
@@ -231,7 +249,7 @@ enum FrameInterpolator {
                 withPresentationTime: time
             ) else {
                 throw Failure.writer(
-                    writer.error?.localizedDescription ?? "?"
+                    writer.error?.localizedDescription ?? "ошибка добавления кадра"
                 )
             }
         }
@@ -248,12 +266,9 @@ enum FrameInterpolator {
 
             let time = sampleTime.seconds
 
-            guard let prev = previous else {
+            guard let previousFrame = previous else {
 
-                startTime = sampleTime
-                origin = time
-
-                writer.startSession(atSourceTime: sampleTime)
+                writer.startSession(atSourceTime: .zero)
 
                 try await append(
                     buffer,
@@ -266,52 +281,51 @@ enum FrameInterpolator {
                 continue
             }
 
-            let gap = time - prev.time
+            let gap = time - previousFrame.time
 
             guard gap > 0 else {
                 continue
             }
 
-            while origin + Double(index) * step <= time + 1e-9 {
-
+            // Создаём кадры на равномерной сетке 1/120 секунды.
+            while index < targetFrameCount {
                 let moment = origin + Double(index) * step
+
+                if moment > time + 0.0000001 {
+                    break
+                }
+
+                let weight = min(
+                    max((moment - previousFrame.time) / gap, 0),
+                    1
+                )
 
                 let frame: CVPixelBuffer
 
                 if gap > holdThreshold {
-
-                    frame = moment >= time - 1e-9
+                    frame = weight >= 0.98
                         ? buffer
-                        : prev.buffer
+                        : previousFrame.buffer
+
+                } else if weight <= 0.02 {
+                    frame = previousFrame.buffer
+
+                } else if weight >= 0.98 {
+                    frame = buffer
+
+                } else if let blended = blend(
+                    previousFrame.buffer,
+                    buffer,
+                    weight: weight,
+                    adaptor: adaptor,
+                    context: context
+                ) {
+                    frame = blended
 
                 } else {
-
-                    let weight = (moment - prev.time) / gap
-
-                    if weight <= 0.02 {
-
-                        frame = prev.buffer
-
-                    } else if weight >= 0.98 {
-
-                        frame = buffer
-
-                    } else if let blended = blend(
-                        prev.buffer,
-                        buffer,
-                        weight: weight,
-                        adaptor: adaptor,
-                        context: context
-                    ) {
-
-                        frame = blended
-
-                    } else {
-
-                        frame = weight < 0.5
-                            ? prev.buffer
-                            : buffer
-                    }
+                    frame = weight < 0.5
+                        ? previousFrame.buffer
+                        : buffer
                 }
 
                 try await append(
@@ -325,15 +339,31 @@ enum FrameInterpolator {
             previous = (buffer, time)
 
             progress(
-                min((time - origin) / duration, 1)
+                min(max((time - origin) / duration, 0), 1)
             )
         }
 
         if reader.status == .failed {
             throw Failure.reader(
-                reader.error?.localizedDescription ?? "?"
+                reader.error?.localizedDescription ?? "ошибка чтения"
             )
         }
+
+        guard let lastFrame = previous?.buffer else {
+            throw Failure.noVideo
+        }
+
+        // Заполняем оставшиеся интервалы последним кадром.
+        // Длительность не должна увеличиваться в несколько раз.
+        while index < targetFrameCount {
+            try await append(
+                lastFrame,
+                at: outputTime(index)
+            )
+            index += 1
+        }
+
+        progress(1)
 
         input.markAsFinished()
 
@@ -341,7 +371,7 @@ enum FrameInterpolator {
 
         guard writer.status == .completed else {
             throw Failure.writer(
-                writer.error?.localizedDescription ?? "?"
+                writer.error?.localizedDescription ?? "ошибка завершения записи"
             )
         }
     }
@@ -432,7 +462,7 @@ enum FrameInterpolator {
         try compVideo.insertTimeRange(
             videoRange,
             of: videoTrack,
-            at: videoRange.start
+            at: .zero
         )
 
         compVideo.preferredTransform =
@@ -451,16 +481,23 @@ enum FrameInterpolator {
                 continue
             }
 
+            let destinationTime = CMTimeSubtract(
+                range.start,
+                try await original.load(.duration).isValid
+                    ? range.start
+                    : .zero
+            )
+
             try? compAudio.insertTimeRange(
                 range,
                 of: audioTrack,
-                at: range.start
+                at: destinationTime
             )
         }
 
         guard let session = AVAssetExportSession(
             asset: composition,
-            presetName: AVAssetExportPresetPassthrough
+            presetName: AVAssetExportPresetHighestQuality
         ) else {
             throw Failure.export(
                 "не удалось создать экспорт"
@@ -482,7 +519,7 @@ enum FrameInterpolator {
 
         guard session.status == .completed else {
             throw Failure.export(
-                session.error?.localizedDescription ?? "?"
+                session.error?.localizedDescription ?? "ошибка экспорта"
             )
         }
     }
