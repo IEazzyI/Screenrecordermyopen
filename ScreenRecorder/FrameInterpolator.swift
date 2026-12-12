@@ -1,9 +1,16 @@
 import AVFoundation
 import CoreImage
 
-/// Достройка кадров 30 → 60 FPS: между двумя соседними кадрами вставляется их смесь 50/50.
-/// Работает на любом iPhone. Это не оптический поток, поэтому на быстром движении возможен лёгкий «призрак».
+/// Приводит запись к ровным 60 FPS при любой исходной частоте (20, 24, 30 или переменной, с микрофризами).
+///
+/// Для каждого момента сетки 1/60 с берутся два ближайших исходных кадра (до и после) и смешиваются
+/// пропорционально положению момента между ними. Это не оптический поток, поэтому на быстром движении
+/// возможен лёгкий «призрак». Очень длинные паузы (статичный экран) не смешиваются, кадр просто держится.
 enum FrameInterpolator {
+
+    /// Паузы длиннее этого значения (сек) считаем статикой и не смешиваем, а повторяем кадр.
+    private static let holdThreshold = 0.35
+    private static let outputFPS = 60.0
 
     enum Failure: LocalizedError {
         case noVideo
@@ -21,7 +28,7 @@ enum FrameInterpolator {
         }
     }
 
-    /// Создаёт в `destination` копию записи, где между кадрами с интервалом ~1/30 с добавлены промежуточные.
+    /// Создаёт в `destination` копию записи с ровными 60 FPS.
     static func interpolateTo60(source: URL, destination: URL, progress: @escaping (Double) -> Void) async throws {
         let readable = readableURL(for: source)
         defer { if readable != source { try? FileManager.default.removeItem(at: readable) } }
@@ -68,14 +75,13 @@ enum FrameInterpolator {
         let duration = max(try await asset.load(.duration).seconds, 0.001)
 
         let width = Int(size.width), height = Int(size.height)
-        // Кадров станет почти вдвое больше, поэтому битрейт тоже повышаем.
-        let bitrate = Int(min(max(sourceRate * 1.5, 4_000_000), 60_000_000))
+        // Кадров станет больше, поэтому битрейт тоже повышаем.
+        let bitrate = Int(min(max(sourceRate * 2, 6_000_000), 60_000_000))
 
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
         ])
-        output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw Failure.reader("нельзя добавить выход чтения") }
         reader.add(output)
 
@@ -103,8 +109,15 @@ enum FrameInterpolator {
         guard writer.startWriting() else { throw Failure.writer(writer.error?.localizedDescription ?? "?") }
 
         let context = CIContext()
-        var started = false
-        var previous: (buffer: CVPixelBuffer, time: CMTime)?
+        let step = 1.0 / outputFPS
+        var startTime = CMTime.zero      // время первого кадра
+        var origin = 0.0                 // то же в секундах
+        var index = 0                    // номер следующего выходного кадра
+        var previous: (buffer: CVPixelBuffer, time: Double)?
+
+        func outputTime(_ i: Int) -> CMTime {
+            CMTimeAdd(startTime, CMTime(value: CMTimeValue(i) * 1000, timescale: 60_000))
+        }
 
         func append(_ buffer: CVPixelBuffer, at time: CMTime) async throws {
             while !input.isReadyForMoreMediaData {
@@ -118,26 +131,48 @@ enum FrameInterpolator {
 
         while reader.status == .reading, let sample = output.copyNextSampleBuffer() {
             guard let buffer = CMSampleBufferGetImageBuffer(sample) else { continue }
-            let time = CMSampleBufferGetPresentationTimeStamp(sample)
+            let sampleTime = CMSampleBufferGetPresentationTimeStamp(sample)
+            let time = sampleTime.seconds
 
-            if !started {
-                writer.startSession(atSourceTime: time)
-                started = true
+            // Первый кадр: от него отсчитывается ровная сетка 60 FPS.
+            guard let prev = previous else {
+                startTime = sampleTime
+                origin = time
+                writer.startSession(atSourceTime: sampleTime)
+                try await append(buffer, at: outputTime(0))
+                index = 1
+                previous = (buffer, time)
+                continue
             }
 
-            if let previous {
-                let gap = CMTimeGetSeconds(CMTimeSubtract(time, previous.time))
-                // Вставляем кадр только там, где интервал близок к 30 FPS (а не пауза статичного экрана).
-                if gap >= 0.022, gap <= 0.055,
-                   let blended = blend(previous.buffer, buffer, adaptor: adaptor, context: context) {
-                    let mid = CMTimeAdd(previous.time, CMTime(seconds: gap / 2, preferredTimescale: 90_000))
-                    try await append(blended, at: mid)
+            let gap = time - prev.time
+            guard gap > 0 else { continue }   // повтор метки времени
+
+            // Заполняем все моменты сетки между предыдущим и текущим исходными кадрами.
+            while origin + Double(index) * step <= time + 1e-9 {
+                let moment = origin + Double(index) * step
+                let frame: CVPixelBuffer
+                if gap > holdThreshold {
+                    // Длинная пауза: не выдумываем движение, держим предыдущий кадр.
+                    frame = moment >= time - 1e-9 ? buffer : prev.buffer
+                } else {
+                    let weight = (moment - prev.time) / gap
+                    if weight <= 0.02 {
+                        frame = prev.buffer
+                    } else if weight >= 0.98 {
+                        frame = buffer
+                    } else if let blended = blend(prev.buffer, buffer, weight: weight, adaptor: adaptor, context: context) {
+                        frame = blended
+                    } else {
+                        frame = weight < 0.5 ? prev.buffer : buffer
+                    }
                 }
+                try await append(frame, at: outputTime(index))
+                index += 1
             }
 
-            try await append(buffer, at: time)
             previous = (buffer, time)
-            progress(min(time.seconds / duration, 1))
+            progress(min((time - origin) / duration, 1))
         }
 
         if reader.status == .failed { throw Failure.reader(reader.error?.localizedDescription ?? "?") }
@@ -147,7 +182,8 @@ enum FrameInterpolator {
         guard writer.status == .completed else { throw Failure.writer(writer.error?.localizedDescription ?? "?") }
     }
 
-    private static func blend(_ a: CVPixelBuffer, _ b: CVPixelBuffer,
+    /// Смесь двух кадров: weight = 0 — только `a`, weight = 1 — только `b`.
+    private static func blend(_ a: CVPixelBuffer, _ b: CVPixelBuffer, weight: Double,
                               adaptor: AVAssetWriterInputPixelBufferAdaptor, context: CIContext) -> CVPixelBuffer? {
         guard let pool = adaptor.pixelBufferPool else { return nil }
         var out: CVPixelBuffer?
@@ -156,7 +192,7 @@ enum FrameInterpolator {
         guard let filter = CIFilter(name: "CIDissolveTransition") else { return nil }
         filter.setValue(CIImage(cvPixelBuffer: a), forKey: kCIInputImageKey)
         filter.setValue(CIImage(cvPixelBuffer: b), forKey: kCIInputTargetImageKey)
-        filter.setValue(0.5, forKey: kCIInputTimeKey)
+        filter.setValue(weight, forKey: kCIInputTimeKey)
         guard let image = filter.outputImage else { return nil }
 
         context.render(image, to: out)
