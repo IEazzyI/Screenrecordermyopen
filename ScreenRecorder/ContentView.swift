@@ -39,11 +39,11 @@ private struct AnimatedBackground: View {
                 let w = proxy.size.width, h = proxy.size.height
                 ZStack {
                     LinearGradient(
-                        colors: [Color(red: 0.07, green: 0.04, blue: 0.22), Color(red: 0.16, green: 0.07, blue: 0.38)],
+                        colors: [Color(red: 0.07, green: 0.08, blue: 0.10), Color(red: 0.14, green: 0.15, blue: 0.18)],
                         startPoint: .topLeading, endPoint: .bottomTrailing)
-                    blob(.pink, size: w * 0.9, x: w * (0.25 + 0.15 * sin(t / 5)), y: h * (0.2 + 0.08 * cos(t / 4)))
-                    blob(.cyan, size: w * 1.0, x: w * (0.8 + 0.12 * cos(t / 6)), y: h * (0.55 + 0.1 * sin(t / 5)))
-                    blob(.purple, size: w * 0.8, x: w * (0.3 + 0.2 * sin(t / 7 + 1)), y: h * (0.9 + 0.05 * cos(t / 3)))
+                    blob(Color(red: 1, green: 0.15, blue: 0.2), size: w * 0.9, x: w * (0.25 + 0.15 * sin(t / 5)), y: h * (0.2 + 0.08 * cos(t / 4)))
+                    blob(Color(red: 0.55, green: 0.57, blue: 0.62), size: w * 1.0, x: w * (0.8 + 0.12 * cos(t / 6)), y: h * (0.55 + 0.1 * sin(t / 5)))
+                    blob(Color(red: 0.6, green: 0.08, blue: 0.12), size: w * 0.8, x: w * (0.3 + 0.2 * sin(t / 7 + 1)), y: h * (0.9 + 0.05 * cos(t / 3)))
                 }
                 .frame(width: w, height: h)
             }
@@ -53,7 +53,7 @@ private struct AnimatedBackground: View {
 
     private func blob(_ color: Color, size: CGFloat, x: CGFloat, y: CGFloat) -> some View {
         Circle()
-            .fill(color.opacity(0.55))
+            .fill(color.opacity(0.38))
             .frame(width: size, height: size)
             .blur(radius: 80)
             .position(x: x, y: y)
@@ -88,7 +88,6 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-                .animation(.spring(response: 0.5, dampingFraction: 0.82), value: settingsStore.settings.interpolate)
                 .animation(.spring(response: 0.5, dampingFraction: 0.82), value: store.recordings)
             }
         }
@@ -200,31 +199,12 @@ struct ContentView: View {
                 }
             }
             divider
-            HStack {
-                Label("Достроить кадры", systemImage: "wand.and.stars")
-                Spacer()
-                Toggle("", isOn: settings.interpolate).labelsHidden()
-            }
-            .padding(14)
-
-            if settingsStore.settings.interpolate {
-                divider
-                row("Достроить до", icon: "forward.frame") {
-                    Picker("", selection: settings.interpolationFPS) {
-                        ForEach(RecordingSettings.interpolationFPSOptions, id: \.self) { Text("\($0) FPS").tag($0) }
-                    }
-                }
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
-            divider
-            row("Увеличить после записи", icon: "arrow.up.left.and.arrow.down.right") {
-                Picker("", selection: settings.upscaleShortSide) {
-                    ForEach(RecordingSettings.upscaleOptions, id: \.self) {
-                        Text(RecordingSettings.upscaleTitle($0)).tag($0)
-                    }
+            row("Достроить до", icon: "wand.and.stars") {
+                Picker("", selection: settings.interpolationFPS) {
+                    ForEach(RecordingSettings.interpolationFPSOptions, id: \.self) { Text("\($0) FPS").tag($0) }
                 }
             }
-            Text("Настройки применяются к следующей записи. Выше экрана устройства запись не растёт — для этого служит «Увеличить после записи» (например, 720p → 1080p). Частоты 70–120 доступны только как цель достройки: система записывает не больше 60 кадров/с.")
+            Text("Настройки применяются к следующей записи. Кадры достраиваются автоматически после остановки записи. Система записывает не больше 60 кадров/с, поэтому 70–120 доступны только как цель достройки.")
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.55))
                 .padding(14)
@@ -248,9 +228,9 @@ struct ContentView: View {
 
     private var fallbackCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(Shared.diagnostics)
+            Text("Скорость обработки зависит от вашего устройства")
                 .font(.footnote)
-                .foregroundStyle(.orange)
+                .foregroundStyle(.white.opacity(0.6))
             PhotosPicker(selection: $pickedItem, matching: .videos) {
                 Label("Обработать видео из «Фото»", systemImage: "photo.on.rectangle.angled")
                     .font(.subheadline.weight(.semibold))
@@ -290,7 +270,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(recording.name).font(.subheadline.weight(.semibold)).lineLimit(1)
                     if let value {
-                        ProgressView(value: value).tint(.cyan)
+                        ProgressView(value: value).tint(.red)
                         Text("Обрабатываю… \(Int(value * 100))%")
                             .font(.caption).foregroundStyle(.white.opacity(0.6))
                     } else {

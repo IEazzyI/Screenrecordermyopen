@@ -52,11 +52,7 @@ final class RecordingStore: ObservableObject {
         do {
             try fm.moveItem(at: source, to: destination)
             let current = RecordingSettings.load()
-            let meta = RecordingMeta(
-                interpolate: true,
-                targetFPS: current.interpolationFPS,
-                upscaleShortSide: current.upscaleShortSide
-            )
+            let meta = RecordingMeta(targetFPS: current.interpolationFPS)
             try JSONEncoder().encode(meta).write(to: metaURL(for: destination), options: .atomic)
         } catch {
             message = "Не удалось добавить видео: \(error.localizedDescription)"
@@ -70,11 +66,7 @@ final class RecordingStore: ObservableObject {
         let current = RecordingSettings.load()
         enqueue(
             recording.url,
-            options: .init(
-                interpolate: true,
-                targetFPS: current.interpolationFPS,
-                upscaleShortSide: current.upscaleShortSide
-            )
+            options: .init(targetFPS: current.interpolationFPS)
         )
     }
 
@@ -136,14 +128,10 @@ final class RecordingStore: ObservableObject {
         for recording in recordings {
             guard let data = try? Data(contentsOf: metaURL(for: recording.url)),
                   let meta = try? JSONDecoder().decode(RecordingMeta.self, from: data),
-                  meta.needsProcessing else { continue }
+                  meta.targetFPS > 0 else { continue }
             enqueue(
                 recording.url,
-                options: .init(
-                    interpolate: meta.interpolate,
-                    targetFPS: meta.targetFPS,
-                    upscaleShortSide: meta.upscaleShortSide
-                )
+                options: .init(targetFPS: meta.targetFPS)
             )
         }
     }
@@ -158,7 +146,7 @@ final class RecordingStore: ObservableObject {
 
     private func processNext() {
         guard !isProcessing, let url = queue.first else { return }
-        let options = pendingOptions[url] ?? .init(interpolate: true, targetFPS: 60, upscaleShortSide: 0)
+        let options = pendingOptions[url] ?? .init(targetFPS: 120)
         isProcessing = true
 
         // Даём системе чуть времени, если пользователь свернёт приложение.

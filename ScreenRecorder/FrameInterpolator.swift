@@ -1,24 +1,14 @@
 import Foundation
 import AVFoundation
 import CoreVideo
-import CoreImage
 import RifeMetal
 
 enum FrameInterpolator {
 
-    /// Что сделать с видео.
+    /// Целевая частота кадров после достройки.
     struct Options {
-        /// Достроить кадры до `targetFPS`.
-        var interpolate: Bool
-        /// Целевая частота кадров.
         var targetFPS: Int
-        /// Увеличить до этой короткой стороны (0 — не увеличивать; уменьшение не делается).
-        var upscaleShortSide: Int
     }
-
-    /// Паузы между исходными кадрами длиннее этого значения (секунды) считаем статикой:
-    /// кадр просто держится, нейросеть движение не выдумывает.
-    private static let holdThreshold = 0.35
 
     enum Failure: LocalizedError {
         case noVideo
@@ -70,7 +60,7 @@ enum FrameInterpolator {
         try await renderVideo(
             asset: asset,
             destination: videoOnly,
-            options: options,
+            targetFPS: max(options.targetFPS, 1),
             progress: progress
         )
 
@@ -118,69 +108,17 @@ enum FrameInterpolator {
         }
     }
 
-    // MARK: - Масштабирование
-
-    /// Размер кадра после увеличения (чётные стороны).
-    private static func outputSize(width: Int, height: Int, upscaleShortSide: Int) -> (width: Int, height: Int) {
-        let shortSide = min(width, height)
-        guard upscaleShortSide > shortSide else { return (width, height) }
-        func even(_ v: Double) -> Int { max(2, Int((v / 2).rounded()) * 2) }
-        let scale = Double(upscaleShortSide) / Double(shortSide)
-        return (even(Double(width) * scale), even(Double(height) * scale))
-    }
-
-    /// Увеличивает кадр фильтром Lanczos и слегка подчёркивает резкость, результат кладёт в буфер из пула кодировщика.
-    private static func upscale(
-        _ buffer: CVPixelBuffer,
-        to size: (width: Int, height: Int),
-        adaptor: AVAssetWriterInputPixelBufferAdaptor,
-        context: CIContext
-    ) throws -> CVPixelBuffer {
-        guard let pool = adaptor.pixelBufferPool else {
-            throw Failure.writer("Нет пула буферов кодировщика.")
-        }
-        var created: CVPixelBuffer?
-        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created) == kCVReturnSuccess,
-              let output = created else {
-            throw Failure.writer("Не удалось выделить буфер кадра.")
-        }
-
-        let source = CIImage(cvPixelBuffer: buffer)
-        let scaleX = Double(size.width) / Double(CVPixelBufferGetWidth(buffer))
-        let scaleY = Double(size.height) / Double(CVPixelBufferGetHeight(buffer))
-
-        var image = source
-        if let lanczos = CIFilter(name: "CILanczosScaleTransform") {
-            lanczos.setValue(source, forKey: kCIInputImageKey)
-            lanczos.setValue(scaleY, forKey: kCIInputScaleKey)
-            lanczos.setValue(scaleX / scaleY, forKey: kCIInputAspectRatioKey)
-            image = lanczos.outputImage ?? source
-        }
-        if let sharpen = CIFilter(name: "CISharpenLuminance") {
-            sharpen.setValue(image, forKey: kCIInputImageKey)
-            sharpen.setValue(0.4, forKey: kCIInputSharpnessKey)
-            image = sharpen.outputImage ?? image
-        }
-
-        context.render(
-            image.cropped(to: CGRect(x: 0, y: 0, width: size.width, height: size.height)),
-            to: output
-        )
-        return output
-    }
-
     // MARK: - RIFE обработка
 
     private static func renderVideo(
         asset: AVURLAsset,
         destination: URL,
-        options: Options,
+        targetFPS: Int,
         progress: @escaping (Double) -> Void
     ) async throws {
 
-        let outputFPS = Double(max(options.targetFPS, 1))
-        let timescale = CMTimeScale(max(options.targetFPS, 1) * 1000)
-        let ciContext = CIContext()
+        let outputFPS = Double(targetFPS)
+        let timescale = CMTimeScale(targetFPS * 1000)
 
         guard let track = try await asset.loadTracks(
             withMediaType: .video
@@ -226,7 +164,6 @@ enum FrameInterpolator {
         var videoInput: AVAssetWriterInput?
         var adaptor: AVAssetWriterInputPixelBufferAdaptor?
 
-        // Удерживаем модель до завершения обработки.
         var interpolator: RifeInterpolator?
         var stream: RifeStream?
 
@@ -235,11 +172,8 @@ enum FrameInterpolator {
 
         var nextFrameIndex = 0
         var lastFrame: CVPixelBuffer?
-        var previousFrame: CVPixelBuffer?
-        var targetSize: (width: Int, height: Int) = (0, 0)
-        var needsUpscale = false
 
-        // Кадр номер index ровно в момент index / fps (целое число тиков).
+        // Кадр номер index ровно в момент index / fps.
         func outputTime(_ index: Int) -> CMTime {
             CMTime(
                 value: CMTimeValue(index) * 1000,
@@ -248,7 +182,7 @@ enum FrameInterpolator {
         }
 
         func append(
-            _ rawBuffer: CVPixelBuffer,
+            _ buffer: CVPixelBuffer,
             at time: CMTime
         ) async throws {
 
@@ -257,10 +191,6 @@ enum FrameInterpolator {
                   let adaptor else {
                 throw Failure.writer("Видеозапись не инициализирована.")
             }
-
-            let buffer = needsUpscale
-                ? try upscale(rawBuffer, to: targetSize, adaptor: adaptor, context: ciContext)
-                : rawBuffer
 
             while !videoInput.isReadyForMoreMediaData {
 
@@ -305,25 +235,15 @@ enum FrameInterpolator {
             // Первый кадр: создаём кодировщик и загружаем RIFE.
             if writer == nil {
 
-                let sourceWidth = CVPixelBufferGetWidth(frame)
-                let sourceHeight = CVPixelBufferGetHeight(frame)
+                let width = CVPixelBufferGetWidth(frame)
+                let height = CVPixelBufferGetHeight(frame)
 
-                targetSize = outputSize(
-                    width: sourceWidth,
-                    height: sourceHeight,
-                    upscaleShortSide: options.upscaleShortSide
+                let bitrate = Int(
+                    min(
+                        max(sourceRate * 2, 8_000_000),
+                        60_000_000
+                    )
                 )
-                needsUpscale = targetSize.width != sourceWidth || targetSize.height != sourceHeight
-                let width = targetSize.width
-                let height = targetSize.height
-
-                // Битрейт растёт с числом пикселей и кадров, но не меньше исходного.
-                let pixelRatio = Double(width * height) / Double(sourceWidth * sourceHeight)
-                let wanted = max(
-                    Double(sourceRate) * 2 * pixelRatio,
-                    Double(width * height) * outputFPS * 0.12
-                )
-                let bitrate = Int(min(max(wanted, 8_000_000), 100_000_000))
 
                 let newWriter = try AVAssetWriter(
                     url: destination,
@@ -338,8 +258,8 @@ enum FrameInterpolator {
                         AVVideoHeightKey: height,
                         AVVideoCompressionPropertiesKey: [
                             AVVideoAverageBitRateKey: bitrate,
-                            AVVideoExpectedSourceFrameRateKey: options.targetFPS,
-                            AVVideoMaxKeyFrameIntervalKey: options.targetFPS
+                            AVVideoExpectedSourceFrameRateKey: targetFPS,
+                            AVVideoMaxKeyFrameIntervalKey: targetFPS
                         ]
                     ]
                 )
@@ -374,6 +294,7 @@ enum FrameInterpolator {
 
                 newWriter.startSession(atSourceTime: .zero)
 
+                // Баланс качества и скорости.
                 let rife = try RifeInterpolator(
                     configuration: .bundled(
                         qualityTier: .balanced
@@ -406,7 +327,7 @@ enum FrameInterpolator {
                 )
 
                 nextFrameIndex = 1
-                previousFrame = frame
+
                 continue
             }
 
@@ -426,15 +347,12 @@ enum FrameInterpolator {
             struct FrameTarget {
                 let index: Int
                 let timestep: Float?
-                let useCurrent: Bool
             }
-
-            let hold = !options.interpolate || gap > holdThreshold
 
             var targets: [FrameTarget] = []
             var timesteps: [Float] = []
 
-            // Собираем временные точки между двумя исходными кадрами.
+            // Собираем все временные точки между двумя исходными кадрами.
             while nextFrameIndex < targetFrameCount {
 
                 let targetTime =
@@ -453,19 +371,7 @@ enum FrameInterpolator {
                     targets.append(
                         FrameTarget(
                             index: nextFrameIndex,
-                            timestep: nil,
-                            useCurrent: true
-                        )
-                    )
-
-                } else if hold {
-
-                    // Длинная пауза или режим без достройки: держим предыдущий кадр.
-                    targets.append(
-                        FrameTarget(
-                            index: nextFrameIndex,
-                            timestep: nil,
-                            useCurrent: false
+                            timestep: nil
                         )
                     )
 
@@ -476,8 +382,7 @@ enum FrameInterpolator {
                     targets.append(
                         FrameTarget(
                             index: nextFrameIndex,
-                            timestep: t,
-                            useCurrent: true
+                            timestep: t
                         )
                     )
 
@@ -487,6 +392,8 @@ enum FrameInterpolator {
                 nextFrameIndex += 1
             }
 
+            // RIFE вычисляет все необходимые промежуточные кадры.
+            // Порядок результатов совпадает с порядком timesteps.
             let generated = try stream.push(
                 frame,
                 timesteps: timesteps
@@ -499,7 +406,7 @@ enum FrameInterpolator {
                 let outputFrame: CVPixelBuffer
 
                 if target.timestep == nil {
-                    outputFrame = target.useCurrent ? frame : (previousFrame ?? frame)
+                    outputFrame = frame
                 } else {
                     guard generatedIndex < generated.count else {
                         throw Failure.model(
@@ -518,7 +425,6 @@ enum FrameInterpolator {
             }
 
             previousSourceTime = currentTime
-            previousFrame = frame
 
             progress(
                 min(max(currentTime / duration, 0), 1)
@@ -551,6 +457,7 @@ enum FrameInterpolator {
         progress(1)
 
         videoInput.markAsFinished()
+
         await writer.finishWriting()
 
         guard writer.status == .completed else {
