@@ -70,6 +70,8 @@ struct ContentView: View {
     @State private var trigger = PickerTrigger()
     @State private var selected: Recording?
     @State private var pickedItem: PhotosPickerItem?
+    @State private var request: JobRequest?
+    @State private var photoJob: RecordingStore.Job?
     @State private var pulse = false
 
     private var settings: Binding<RecordingSettings> { $settingsStore.settings }
@@ -83,7 +85,8 @@ struct ContentView: View {
                     header
                     recordButton
                     settingsCard
-                    processingCard
+                    frameRateCard
+                    upscaleCard
                     recordingsSection
                 }
                 .padding(.horizontal, 16)
@@ -92,6 +95,10 @@ struct ContentView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(item: $request) { req in
+            PickRecordingSheet(job: req.job, pickedItem: $pickedItem) { photoJob = req.job }
+                .environmentObject(store)
+        }
         .sheet(item: $selected) { recording in
             PlayerSheet(recording: recording).environmentObject(store)
         }
@@ -114,7 +121,7 @@ struct ContentView: View {
             guard let item else { return }
             Task {
                 if let video = try? await item.loadTransferable(type: PickedVideo.self) {
-                    store.importVideo(video.url)
+                    store.importVideo(video.url, job: photoJob ?? .frames(settingsStore.settings.interpolationFPS))
                 } else {
                     store.message = "Не удалось загрузить видео из «Фото»."
                 }
@@ -221,14 +228,41 @@ struct ContentView: View {
         .padding(.vertical, 6)
     }
 
-    private var processingCard: some View {
+    private func processButton(_ title: String, job: RecordingStore.Job) -> some View {
+        Button {
+            request = JobRequest(job: job)
+        } label: {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(Color.red.opacity(0.85), in: Capsule())
+                .foregroundStyle(.white)
+        }
+        .buttonStyle(PressStyle())
+        .padding(.horizontal, 14)
+        .padding(.bottom, 14)
+    }
+
+    private var frameRateCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             row("Frame rate gen", icon: "wand.and.stars") {
                 Picker("", selection: settings.interpolationFPS) {
                     ForEach(RecordingSettings.interpolationFPSOptions, id: \.self) { Text("\($0) FPS").tag($0) }
                 }
             }
-            divider
+            Text("Достраивает кадры до выбранной частоты. После записи это происходит само, а здесь можно запустить для любого видео.")
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.55))
+                .padding(14)
+            processButton("Обработать кадры", job: .frames(settingsStore.settings.interpolationFPS))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glass()
+    }
+
+    private var upscaleCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
             row("Upscale", icon: "arrow.up.left.and.arrow.down.right") {
                 Picker("", selection: settings.upscaleShortSide) {
                     ForEach(RecordingSettings.upscaleOptions, id: \.self) {
@@ -236,23 +270,16 @@ struct ContentView: View {
                     }
                 }
             }
-            Text("После остановки записи кадры достраиваются до выбранной частоты, а картинка при желании увеличивается (например, 480p → 1080p). Во время обработки держи приложение открытым: в фоне iOS не даёт использовать видеокарту.")
+            Text("Увеличивает картинку до выбранного качества (например, 480p → 1080p). Работает отдельно от достройки кадров.")
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.55))
                 .padding(14)
-            if !Shared.hasGroup {
-                divider
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Скорость обработки зависит от вашего устройства")
-                        .font(.footnote)
-                        .foregroundStyle(.white.opacity(0.6))
-                    PhotosPicker(selection: $pickedItem, matching: .videos) {
-                        Label("Обработать видео из «Фото»", systemImage: "photo.on.rectangle.angled")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                }
-                .padding(14)
-            }
+            processButton("Увеличить качество", job: .upscale(settingsStore.settings.upscaleShortSide))
+            Text("Скорость обработки зависит от вашего устройства. Держи приложение открытым: в фоне iOS не даёт использовать видеокарту.")
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.6))
+                .padding(.horizontal, 14)
+                .padding(.bottom, 14)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .glass()
@@ -304,8 +331,11 @@ struct ContentView: View {
         .buttonStyle(PressStyle())
         .disabled(value != nil)
         .contextMenu {
-            Button { store.interpolate(recording) } label: {
-                Label("Обработать (достроить / увеличить)", systemImage: "wand.and.stars")
+            Button { store.run(recording, job: .frames(settingsStore.settings.interpolationFPS)) } label: {
+                Label("Достроить кадры", systemImage: "wand.and.stars")
+            }
+            Button { store.run(recording, job: .upscale(settingsStore.settings.upscaleShortSide)) } label: {
+                Label("Увеличить качество", systemImage: "arrow.up.left.and.arrow.down.right")
             }
             Button(role: .destructive) { store.delete(recording) } label: {
                 Label("Удалить", systemImage: "trash")
@@ -387,5 +417,64 @@ private struct PlayerSheet: View {
         }
         .onAppear { player = AVPlayer(url: recording.url) }
         .onDisappear { player?.pause() }
+    }
+}
+
+private struct JobRequest: Identifiable {
+    let id = UUID()
+    let job: RecordingStore.Job
+}
+
+/// Выбор видео для обработки: из списка записей или из «Фото».
+private struct PickRecordingSheet: View {
+    let job: RecordingStore.Job
+    @Binding var pickedItem: PhotosPickerItem?
+    let onPhotos: () -> Void
+    @EnvironmentObject private var store: RecordingStore
+    @Environment(\.dismiss) private var dismiss
+
+    private var title: String {
+        switch job {
+        case .frames(let fps): return "Кадры до \(fps) FPS"
+        case .upscale(let side): return "Upscale до \(RecordingSettings.upscaleTitle(side))"
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    PhotosPicker(selection: $pickedItem, matching: .videos) {
+                        Label("Выбрать из «Фото»", systemImage: "photo.on.rectangle.angled")
+                    }
+                    .simultaneousGesture(TapGesture().onEnded { onPhotos() })
+                }
+                Section("Записи") {
+                    if store.recordings.isEmpty {
+                        Text("Пока пусто").foregroundStyle(.secondary)
+                    }
+                    ForEach(store.recordings) { recording in
+                        Button {
+                            store.run(recording, job: job)
+                            dismiss()
+                        } label: {
+                            Text(recording.name)
+                        }
+                        .disabled(store.progress[recording.url] != nil)
+                    }
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("Закрыть") { dismiss() }
+                }
+            }
+            .onChange(of: pickedItem) { item in
+                if item != nil { dismiss() }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }

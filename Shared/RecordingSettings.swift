@@ -67,7 +67,7 @@ struct RecordingSettings: Codable, Equatable {
     ]
 
     /// Увеличить видео до этой короткой стороны после записи. 0 — выключено.
-    static let upscaleOptions = [0, 720, 1080, 1440, 2160]
+    static let upscaleOptions = [720, 900, 1080, 1440, 2160]
 
     static func upscaleTitle(_ shortSide: Int) -> String {
         switch shortSide {
@@ -86,7 +86,7 @@ struct RecordingSettings: Codable, Equatable {
     /// Целевая частота кадров после достройки (нейросеть RIFE, достройка всегда включена).
     var interpolationFPS: Int = 120
     /// Короткая сторона для увеличения после записи (0 — не увеличивать).
-    var upscaleShortSide: Int = 0
+    var upscaleShortSide: Int = 1080
 
     init() {}
 
@@ -101,7 +101,7 @@ struct RecordingSettings: Codable, Equatable {
         bitrateMbps = try c.decodeIfPresent(Int.self, forKey: .bitrateMbps) ?? 0
         fps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? 60
         interpolationFPS = try c.decodeIfPresent(Int.self, forKey: .interpolationFPS) ?? 120
-        upscaleShortSide = try c.decodeIfPresent(Int.self, forKey: .upscaleShortSide) ?? 0
+        upscaleShortSide = try c.decodeIfPresent(Int.self, forKey: .upscaleShortSide) ?? 1080
     }
 
     func encode(to encoder: Encoder) throws {

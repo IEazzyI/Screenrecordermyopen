@@ -60,10 +60,20 @@ enum FrameInterpolator {
             try? FileManager.default.removeItem(at: videoOnly)
         }
 
+        // targetFPS == 0 — режим «только увеличение»: частота остаётся как у исходника, нейросеть не нужна.
+        let useRife = options.targetFPS > 0
+        var fps = options.targetFPS
+        if !useRife {
+            let nominal = try await asset.loadTracks(withMediaType: .video).first?
+                .load(.nominalFrameRate) ?? 30
+            fps = max(Int(nominal.rounded()), 1)
+        }
+
         try await renderVideo(
             asset: asset,
             destination: videoOnly,
-            targetFPS: max(options.targetFPS, 1),
+            targetFPS: fps,
+            useRife: useRife,
             upscaleShortSide: options.upscaleShortSide,
             progress: progress
         )
@@ -168,6 +178,7 @@ enum FrameInterpolator {
         asset: AVURLAsset,
         destination: URL,
         targetFPS: Int,
+        useRife: Bool,
         upscaleShortSide: Int,
         progress: @escaping (Double) -> Void
     ) async throws {
@@ -224,6 +235,7 @@ enum FrameInterpolator {
 
         var interpolator: RifeInterpolator?
         var stream: RifeStream?
+        var previousFrame: CVPixelBuffer?
 
         var firstSourceTime: Double?
         var previousSourceTime: Double?
@@ -367,29 +379,32 @@ enum FrameInterpolator {
                 newWriter.startSession(atSourceTime: .zero)
 
                 // Баланс качества и скорости.
-                let rife = try RifeInterpolator(
-                    configuration: .bundled(
-                        qualityTier: .balanced
+                if useRife {
+                    let rife = try RifeInterpolator(
+                        configuration: .bundled(
+                            qualityTier: .balanced
+                        )
                     )
-                )
 
-                // Нейросеть работает в исходном размере, увеличение — на выходе.
-                let rifeStream = try rife.makeStream(
-                    width: sourceWidth,
-                    height: sourceHeight
-                )
+                    // Нейросеть работает в исходном размере, увеличение — на выходе.
+                    let rifeStream = try rife.makeStream(
+                        width: sourceWidth,
+                        height: sourceHeight
+                    )
 
-                // Первый push только заполняет кэш модели.
-                _ = try rifeStream.push(
-                    frame,
-                    timesteps: []
-                )
+                    // Первый push только заполняет кэш модели.
+                    _ = try rifeStream.push(
+                        frame,
+                        timesteps: []
+                    )
+
+                    interpolator = rife
+                    stream = rifeStream
+                }
 
                 writer = newWriter
                 videoInput = input
                 adaptor = pixelAdaptor
-                interpolator = rife
-                stream = rifeStream
 
                 firstSourceTime = sampleTime
                 previousSourceTime = 0
@@ -400,13 +415,13 @@ enum FrameInterpolator {
                 )
 
                 nextFrameIndex = 1
+                previousFrame = frame
 
                 continue
             }
 
             guard let origin = firstSourceTime,
-                  let previousTime = previousSourceTime,
-                  let stream else {
+                  let previousTime = previousSourceTime else {
                 continue
             }
 
@@ -420,6 +435,7 @@ enum FrameInterpolator {
             struct FrameTarget {
                 let index: Int
                 let timestep: Float?
+                var usePrevious = false
             }
 
             var targets: [FrameTarget] = []
@@ -448,6 +464,17 @@ enum FrameInterpolator {
                         )
                     )
 
+                } else if fraction > 0 && !useRife {
+
+                    // Без нейросети берём ближайший настоящий кадр.
+                    targets.append(
+                        FrameTarget(
+                            index: nextFrameIndex,
+                            timestep: nil,
+                            usePrevious: fraction < 0.5
+                        )
+                    )
+
                 } else if fraction > 0 {
 
                     let t = Float(fraction)
@@ -467,10 +494,10 @@ enum FrameInterpolator {
 
             // RIFE вычисляет все необходимые промежуточные кадры.
             // Порядок результатов совпадает с порядком timesteps.
-            let generated = try stream.push(
+            let generated = try stream?.push(
                 frame,
                 timesteps: timesteps
-            )
+            ) ?? []
 
             var generatedIndex = 0
 
@@ -479,7 +506,7 @@ enum FrameInterpolator {
                 let outputFrame: CVPixelBuffer
 
                 if target.timestep == nil {
-                    outputFrame = frame
+                    outputFrame = target.usePrevious ? (previousFrame ?? frame) : frame
                 } else {
                     guard generatedIndex < generated.count else {
                         throw Failure.model(
@@ -498,6 +525,7 @@ enum FrameInterpolator {
             }
 
             previousSourceTime = currentTime
+            previousFrame = frame
 
             progress(
                 min(max(currentTime / duration, 0), 1)

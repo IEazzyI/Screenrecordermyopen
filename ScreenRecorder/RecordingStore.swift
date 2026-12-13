@@ -45,29 +45,40 @@ final class RecordingStore: ObservableObject {
         load()
     }
 
-    /// Добавляет видео (например, выбранное из «Фото») в список и ставит его на достройку до выбранного FPS.
-    func importVideo(_ source: URL) {
+    /// Отдельная задача обработки: либо достройка кадров, либо увеличение картинки.
+    enum Job {
+        case frames(Int)
+        case upscale(Int)
+
+        var options: FrameInterpolator.Options {
+            switch self {
+            case .frames(let fps): return .init(targetFPS: fps, upscaleShortSide: 0)
+            case .upscale(let side): return .init(targetFPS: 0, upscaleShortSide: side)
+            }
+        }
+    }
+
+    /// Добавляет видео (например, выбранное из «Фото») в список и запускает обработку.
+    func importVideo(_ source: URL, job: Job) {
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let destination = documents.appendingPathComponent("Imported-\(stamp).mp4")
         do {
             try fm.moveItem(at: source, to: destination)
-            let current = RecordingSettings.load()
-            let meta = RecordingMeta(targetFPS: current.interpolationFPS, upscaleShortSide: current.upscaleShortSide)
-            try JSONEncoder().encode(meta).write(to: metaURL(for: destination), options: .atomic)
         } catch {
             message = "Не удалось добавить видео: \(error.localizedDescription)"
             return
         }
-        refresh()
+        load()
+        run(destination, job: job)
     }
 
-    /// Ручной запуск достройки до выбранного FPS.
-    func interpolate(_ recording: Recording) {
-        let current = RecordingSettings.load()
-        enqueue(
-            recording.url,
-            options: .init(targetFPS: current.interpolationFPS, upscaleShortSide: current.upscaleShortSide)
-        )
+    /// Ручной запуск обработки выбранной записи.
+    func run(_ recording: Recording, job: Job) {
+        run(recording.url, job: job)
+    }
+
+    private func run(_ url: URL, job: Job) {
+        enqueue(url, options: job.options)
     }
 
     func saveToPhotos(_ recording: Recording) async {
