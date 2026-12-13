@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: macos-latest
@@ -36,3 +38,14 @@ jobs:
         with:
           name: ScreenRecorder-ipa
           path: ScreenRecorder.ipa
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          cp ScreenRecorder.ipa Visual-Screen-Recorder.ipa
+          gh release create "$TAG" Visual-Screen-Recorder.ipa \
+            --target "${{ github.sha }}" \
+            --title "Visual Screen Recorder $TAG" \
+            --notes "Неподписанный IPA: подпиши его в LSign. Сборка из коммита ${{ github.sha }}."
