@@ -1,0 +1,19 @@
+name = "vsr-subscription"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+
+# Ежедневное автопродление (06:00 UTC)
+[triggers]
+crons = ["0 6 * * *"]
+
+# Хранилище подписок. Создай: npx wrangler kv namespace create SUBS
+# и вставь полученный id сюда.
+[[kv_namespaces]]
+binding = "SUBS"
+id = "REPLACE_WITH_KV_ID"
+
+[vars]
+PRICE_RUB = "200.00"
+PERIOD_DAYS = "30"
+# Страница, на которую вернётся человек после оплаты (можно любой свой адрес)
+RETURN_URL = "https://example.com/paid"

@@ -71,6 +71,8 @@ struct ContentView: View {
     @State private var selected: Recording?
     @State private var pickedItem: PhotosPickerItem?
     @State private var request: JobRequest?
+    @ObservedObject private var subscription = SubscriptionStore.shared
+    @Environment(\.openURL) private var openURL
     @State private var photoFPS: Int?
     @State private var pulse = false
 
@@ -85,6 +87,7 @@ struct ContentView: View {
                     header
                     recordButton
                     settingsCard
+                    subscriptionCard
                     frameRateCard
                     recordingsSection
                 }
@@ -110,6 +113,7 @@ struct ContentView: View {
             Text(store.message ?? "")
         }
         .onAppear {
+            Task { await subscription.refresh() }
             store.refresh()
             if !Shared.hasGroup {
                 PHPhotoLibrary.requestAuthorization(for: .addOnly) { _ in }
@@ -128,7 +132,12 @@ struct ContentView: View {
             }
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .active { store.refresh() }
+            if phase == .active {
+                Task {
+                    await subscription.refresh()
+                    store.refresh()
+                }
+            }
         }
     }
 
@@ -241,6 +250,60 @@ struct ContentView: View {
         .buttonStyle(PressStyle())
         .padding(.horizontal, 14)
         .padding(.bottom, 14)
+    }
+
+    private var subscriptionCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Подписка", systemImage: "star.circle")
+                    .font(.headline)
+                Spacer()
+                Text(subscription.allowsProcessing ? (subscription.active ? "Активна" : "Бесплатно") : "Не активна")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(subscription.allowsProcessing ? .green : .red)
+            }
+            if subscription.active, let expires = subscription.expires {
+                Text("Действует до \(expires.formatted(date: .long, time: .omitted))" + (subscription.autoRenew ? ", продлится автоматически." : "."))
+                    .font(.caption).foregroundStyle(.white.opacity(0.6))
+                if subscription.autoRenew {
+                    Button("Отключить автопродление") {
+                        Task { await subscription.cancelAutoRenew() }
+                    }
+                    .font(.footnote)
+                }
+            } else if SubscriptionConfig.isEnforced {
+                Text("Обработка кадров (Frame rate gen) — \(SubscriptionConfig.priceText). Запись экрана бесплатна.")
+                    .font(.caption).foregroundStyle(.white.opacity(0.6))
+                Button {
+                    Task {
+                        if let url = await subscription.startPayment() { openURL(url) }
+                    }
+                } label: {
+                    Text(subscription.busy ? "Открываю…" : "Оформить подписку")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(Color.red.opacity(0.85), in: Capsule())
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(PressStyle())
+                .disabled(subscription.busy)
+            } else {
+                Text("Подписка пока не подключена: все функции доступны.")
+                    .font(.caption).foregroundStyle(.white.opacity(0.6))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .glass()
+        .alert("Подписка", isPresented: Binding(
+            get: { subscription.error != nil },
+            set: { if !$0 { subscription.error = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(subscription.error ?? "")
+        }
     }
 
     private var frameRateCard: some View {

@@ -65,6 +65,10 @@ final class RecordingStore: ObservableObject {
     }
 
     private func run(_ url: URL, fps: Int) {
+        guard SubscriptionStore.shared.allowsProcessing else {
+            message = "Обработка кадров доступна по подписке (\(SubscriptionConfig.priceText))."
+            return
+        }
         enqueue(url, options: .init(targetFPS: fps))
     }
 
@@ -135,6 +139,8 @@ final class RecordingStore: ObservableObject {
     }
 
     private func enqueue(_ url: URL, options: FrameInterpolator.Options) {
+        // Без подписки метка остаётся, и обработка начнётся сама после оплаты.
+        guard SubscriptionStore.shared.allowsProcessing else { return }
         guard progress[url] == nil else { return }
         queue.append(url)
         pendingOptions[url] = options
