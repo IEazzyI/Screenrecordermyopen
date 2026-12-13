@@ -8,6 +8,7 @@ enum FrameInterpolator {
     /// Целевая частота кадров после достройки.
     struct Options {
         var targetFPS: Int
+        var quality: RecordingSettings.Quality = .balanced
     }
 
     enum Failure: LocalizedError {
@@ -61,6 +62,7 @@ enum FrameInterpolator {
             asset: asset,
             destination: videoOnly,
             targetFPS: max(options.targetFPS, 1),
+            quality: options.quality,
             progress: progress
         )
 
@@ -114,6 +116,7 @@ enum FrameInterpolator {
         asset: AVURLAsset,
         destination: URL,
         targetFPS: Int,
+        quality: RecordingSettings.Quality,
         progress: @escaping (Double) -> Void
     ) async throws {
 
@@ -295,11 +298,15 @@ enum FrameInterpolator {
                 newWriter.startSession(atSourceTime: .zero)
 
                 // Баланс качества и скорости.
-                let rife = try RifeInterpolator(
-                    configuration: .bundled(
-                        qualityTier: .balanced
-                    )
-                )
+                let rife: RifeInterpolator
+                switch quality {
+                case .fast:
+                    rife = try RifeInterpolator(configuration: .bundled(qualityTier: .fast))
+                case .balanced:
+                    rife = try RifeInterpolator(configuration: .bundled(qualityTier: .balanced))
+                case .best:
+                    rife = try RifeInterpolator(configuration: .bundled(qualityTier: .quality))
+                }
 
                 let rifeStream = try rife.makeStream(
                     width: width,

@@ -194,6 +194,20 @@ struct ContentView: View {
 
     private var settingsCard: some View {
         VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(RecordingSettings.presets) { preset in
+                        Button(preset.title) {
+                            withAnimation { settingsStore.settings.apply(preset) }
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                    }
+                }
+                .padding(14)
+            }
+            divider
             row("Разрешение", icon: "rectangle.dashed") {
                 Picker("", selection: settings.resolution) {
                     ForEach(RecordingSettings.Resolution.allCases) { Text($0.title).tag($0) }
@@ -311,6 +325,12 @@ struct ContentView: View {
             row("Frame rate gen", icon: "wand.and.stars") {
                 Picker("", selection: settings.interpolationFPS) {
                     ForEach(RecordingSettings.interpolationFPSOptions, id: \.self) { Text("\($0) FPS").tag($0) }
+                }
+            }
+            divider
+            row("Качество", icon: "dial.medium") {
+                Picker("", selection: settings.quality) {
+                    ForEach(RecordingSettings.Quality.allCases) { Text($0.title).tag($0) }
                 }
             }
             Text("Достраивает кадры до выбранной частоты. После записи это происходит само, а здесь можно запустить для любого видео. Скорость обработки зависит от вашего устройства. Держи приложение открытым: в фоне iOS не даёт использовать видеокарту.")
@@ -467,6 +487,8 @@ private struct PickRecordingSheet: View {
     let onPhotos: () -> Void
     @EnvironmentObject private var store: RecordingStore
     @Environment(\.dismiss) private var dismiss
+    @State private var selection: Set<URL> = []
+    @State private var estimates: [URL: String] = [:]
 
     private var title: String { "Кадры до \(fps) FPS" }
 
@@ -479,19 +501,56 @@ private struct PickRecordingSheet: View {
                     }
                     .simultaneousGesture(TapGesture().onEnded { onPhotos() })
                 }
-                Section("Записи") {
+                Section("Записи (можно выбрать несколько)") {
                     if store.recordings.isEmpty {
                         Text("Пока пусто").foregroundStyle(.secondary)
                     }
                     ForEach(store.recordings) { recording in
                         Button {
-                            store.run(recording, fps: fps)
-                            dismiss()
+                            if selection.contains(recording.url) {
+                                selection.remove(recording.url)
+                            } else {
+                                selection.insert(recording.url)
+                            }
                         } label: {
-                            Text(recording.name)
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(recording.name)
+                                    if let text = estimates[recording.url] {
+                                        Text(text).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: selection.contains(recording.url) ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(selection.contains(recording.url) ? .red : .secondary)
+                            }
                         }
                         .disabled(store.progress[recording.url] != nil)
+                        .task {
+                            let e = await store.estimate(for: recording, fps: fps)
+                            let size = ByteCountFormatter.string(fromByteCount: e.bytes, countStyle: .file)
+                            let time = e.seconds.map { "~\(Self.format($0))" } ?? "время: после первой обработки"
+                            estimates[recording.url] = "\(time) · размер ≈ \(size)"
+                        }
                     }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if !selection.isEmpty {
+                    Button {
+                        for recording in store.recordings where selection.contains(recording.url) {
+                            store.run(recording, fps: fps)
+                        }
+                        dismiss()
+                    } label: {
+                        Text("Запустить (\(selection.count))")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(Color.red, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    .padding()
                 }
             }
             .navigationTitle(title)
@@ -506,5 +565,10 @@ private struct PickRecordingSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    private static func format(_ seconds: Double) -> String {
+        let total = Int(seconds.rounded())
+        return total >= 60 ? "\(total / 60) мин \(total % 60) с" : "\(max(total, 1)) с"
     }
 }

@@ -66,17 +66,54 @@ struct RecordingSettings: Codable, Equatable {
         20, 25, 30, 40, 50, 60, 80, 100
     ]
 
+    enum Quality: String, Codable, CaseIterable, Identifiable {
+        case fast, balanced, best
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .fast: return "Быстро"
+            case .balanced: return "Баланс"
+            case .best: return "Максимум"
+            }
+        }
+    }
+
+    /// Готовые наборы настроек записи.
+    struct Preset: Identifiable {
+        let id: String
+        let title: String
+        let resolution: Resolution
+        let bitrateMbps: Int
+        let fps: Int
+        let interpolationFPS: Int
+    }
+
+    static let presets: [Preset] = [
+        Preset(id: "game", title: "Игра 60 FPS", resolution: .original, bitrateMbps: 0, fps: 60, interpolationFPS: 120),
+        Preset(id: "light", title: "Лёгкий файл", resolution: .p720, bitrateMbps: 6, fps: 30, interpolationFPS: 60),
+        Preset(id: "max", title: "Макс. качество", resolution: .original, bitrateMbps: 40, fps: 60, interpolationFPS: 120)
+    ]
+
+    mutating func apply(_ preset: Preset) {
+        resolution = preset.resolution
+        bitrateMbps = preset.bitrateMbps
+        fps = preset.fps
+        interpolationFPS = preset.interpolationFPS
+    }
+
     var resolution: Resolution = .original
     var bitrateMbps: Int = 0
     var fps: Int = 60
     /// Целевая частота кадров после достройки (нейросеть RIFE, достройка всегда включена).
     var interpolationFPS: Int = 120
+    /// Качество нейросети: скорость против точности.
+    var quality: Quality = .balanced
 
     init() {}
 
     // Старые файлы настроек не содержат новых полей, поэтому читаем каждое с запасным значением.
     private enum CodingKeys: String, CodingKey {
-        case resolution, bitrateMbps, fps, interpolationFPS
+        case resolution, bitrateMbps, fps, interpolationFPS, quality
     }
 
     init(from decoder: Decoder) throws {
@@ -85,6 +122,7 @@ struct RecordingSettings: Codable, Equatable {
         bitrateMbps = try c.decodeIfPresent(Int.self, forKey: .bitrateMbps) ?? 0
         fps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? 60
         interpolationFPS = try c.decodeIfPresent(Int.self, forKey: .interpolationFPS) ?? 120
+        quality = try c.decodeIfPresent(Quality.self, forKey: .quality) ?? .balanced
     }
 
     func encode(to encoder: Encoder) throws {
@@ -93,6 +131,7 @@ struct RecordingSettings: Codable, Equatable {
         try c.encode(bitrateMbps, forKey: .bitrateMbps)
         try c.encode(fps, forKey: .fps)
         try c.encode(interpolationFPS, forKey: .interpolationFPS)
+        try c.encode(quality, forKey: .quality)
     }
 
     // MARK: - Хранение

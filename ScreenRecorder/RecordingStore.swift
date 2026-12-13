@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 import Photos
 import UIKit
 
@@ -69,7 +70,7 @@ final class RecordingStore: ObservableObject {
             message = "Обработка кадров доступна по подписке (\(SubscriptionConfig.priceText))."
             return
         }
-        enqueue(url, options: .init(targetFPS: fps))
+        enqueue(url, options: .init(targetFPS: fps, quality: RecordingSettings.load().quality))
     }
 
     func saveToPhotos(_ recording: Recording) async {
@@ -162,6 +163,9 @@ final class RecordingStore: ObservableObject {
         // Пока идёт обработка, не даём экрану погаснуть: в фоне iOS запрещает видеокарте работать.
         UIApplication.shared.isIdleTimerDisabled = true
 
+        let started = Date()
+        let sourceDuration = AVURLAsset(url: url).duration.seconds
+
         Task {
             var interrupted = false
             let temp = fm.temporaryDirectory.appendingPathComponent("out-\(UUID().uuidString).mp4")
@@ -173,6 +177,11 @@ final class RecordingStore: ObservableObject {
                     }
                 }.value
                 _ = try fm.replaceItemAt(url, withItemAt: temp)
+                // Запоминаем скорость устройства для оценки времени.
+                let frames = sourceDuration * Double(options.targetFPS)
+                if frames > 0 {
+                    UserDefaults.standard.set(Date().timeIntervalSince(started) / frames, forKey: "proc.secPerFrame")
+                }
             } catch {
                 try? fm.removeItem(at: temp)
                 if UIApplication.shared.applicationState != .active {
@@ -195,5 +204,15 @@ final class RecordingStore: ObservableObject {
             load()
             processNext()
         }
+    }
+
+    /// Примерное время и размер результата для записи.
+    func estimate(for recording: Recording, fps: Int) async -> (seconds: Double?, bytes: Int64) {
+        let asset = AVURLAsset(url: recording.url)
+        let duration = (try? await asset.load(.duration).seconds) ?? 0
+        let perFrame = UserDefaults.standard.double(forKey: "proc.secPerFrame")
+        let seconds: Double? = (perFrame > 0 && duration > 0) ? duration * Double(fps) * perFrame : nil
+        // Битрейт результата — примерно вдвое выше исходного (так в обработчике).
+        return (seconds, recording.size * 2)
     }
 }
