@@ -83,7 +83,7 @@ struct ContentView: View {
                     header
                     recordButton
                     settingsCard
-                    if !Shared.hasGroup { fallbackCard }
+                    processingCard
                     recordingsSection
                 }
                 .padding(.horizontal, 16)
@@ -199,12 +199,7 @@ struct ContentView: View {
                 }
             }
             divider
-            row("Достроить до", icon: "wand.and.stars") {
-                Picker("", selection: settings.interpolationFPS) {
-                    ForEach(RecordingSettings.interpolationFPSOptions, id: \.self) { Text("\($0) FPS").tag($0) }
-                }
-            }
-            Text("Настройки применяются к следующей записи. Кадры достраиваются автоматически после остановки записи. Система записывает не больше 60 кадров/с, поэтому 70–120 доступны только как цель достройки.")
+            Text("Настройки применяются к следующей записи. Система записывает не больше 60 кадров/с.")
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.55))
                 .padding(14)
@@ -226,18 +221,32 @@ struct ContentView: View {
         .padding(.vertical, 6)
     }
 
-    private var fallbackCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Скорость обработки зависит от вашего устройства")
-                .font(.footnote)
-                .foregroundStyle(.white.opacity(0.6))
-            PhotosPicker(selection: $pickedItem, matching: .videos) {
-                Label("Обработать видео из «Фото»", systemImage: "photo.on.rectangle.angled")
-                    .font(.subheadline.weight(.semibold))
+    private var processingCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            row("Frame rate gen", icon: "wand.and.stars") {
+                Picker("", selection: settings.interpolationFPS) {
+                    ForEach(RecordingSettings.interpolationFPSOptions, id: \.self) { Text("\($0) FPS").tag($0) }
+                }
+            }
+            Text("Кадры достраиваются автоматически после остановки записи до выбранной частоты.")
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.55))
+                .padding(14)
+            if !Shared.hasGroup {
+                divider
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Скорость обработки зависит от вашего устройства")
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.6))
+                    PhotosPicker(selection: $pickedItem, matching: .videos) {
+                        Label("Обработать видео из «Фото»", systemImage: "photo.on.rectangle.angled")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                }
+                .padding(14)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
         .glass()
     }
 

@@ -51,11 +51,14 @@ struct RecordingSettings: Codable, Equatable {
     /// Частота кадров записи.
     static let fpsOptions = [
         15, 23, 24, 25, 30, 35, 40, 45,
-        50, 55, 60, 70, 80, 90, 100, 120
+        50, 55, 60
     ]
 
     /// Целевая частота после достройки (меньше 30 не имеет смысла).
-    static let interpolationFPSOptions = fpsOptions.filter { $0 >= 30 }
+    static let interpolationFPSOptions = [
+        30, 35, 40, 45, 50, 55, 60,
+        70, 80, 90, 100, 120
+    ]
 
     /// 0 означает «авто».
     static let bitrateOptions = [
