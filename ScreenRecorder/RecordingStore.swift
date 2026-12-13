@@ -52,7 +52,7 @@ final class RecordingStore: ObservableObject {
         do {
             try fm.moveItem(at: source, to: destination)
             let current = RecordingSettings.load()
-            let meta = RecordingMeta(targetFPS: current.interpolationFPS)
+            let meta = RecordingMeta(targetFPS: current.interpolationFPS, upscaleShortSide: current.upscaleShortSide)
             try JSONEncoder().encode(meta).write(to: metaURL(for: destination), options: .atomic)
         } catch {
             message = "Не удалось добавить видео: \(error.localizedDescription)"
@@ -66,7 +66,7 @@ final class RecordingStore: ObservableObject {
         let current = RecordingSettings.load()
         enqueue(
             recording.url,
-            options: .init(targetFPS: current.interpolationFPS)
+            options: .init(targetFPS: current.interpolationFPS, upscaleShortSide: current.upscaleShortSide)
         )
     }
 
@@ -131,7 +131,7 @@ final class RecordingStore: ObservableObject {
                   meta.targetFPS > 0 else { continue }
             enqueue(
                 recording.url,
-                options: .init(targetFPS: meta.targetFPS)
+                options: .init(targetFPS: meta.targetFPS, upscaleShortSide: meta.upscaleShortSide)
             )
         }
     }
@@ -155,7 +155,11 @@ final class RecordingStore: ObservableObject {
             UIApplication.shared.endBackgroundTask(background)
         }
 
+        // Пока идёт обработка, не даём экрану погаснуть: в фоне iOS запрещает видеокарте работать.
+        UIApplication.shared.isIdleTimerDisabled = true
+
         Task {
+            var interrupted = false
             let temp = fm.temporaryDirectory.appendingPathComponent("out-\(UUID().uuidString).mp4")
             do {
                 try? fm.removeItem(at: temp)
@@ -167,10 +171,17 @@ final class RecordingStore: ObservableObject {
                 _ = try fm.replaceItemAt(url, withItemAt: temp)
             } catch {
                 try? fm.removeItem(at: temp)
-                message = "Не удалось достроить кадры: \(error.localizedDescription)"
+                if UIApplication.shared.applicationState != .active {
+                    // Приложение свернули: обработка прервана, продолжим при возвращении.
+                    interrupted = true
+                } else {
+                    message = "Не удалось обработать видео: \(error.localizedDescription)"
+                }
             }
-            // В любом случае убираем метку, чтобы не пытаться снова при каждом запуске.
-            try? fm.removeItem(at: metaURL(for: url))
+            if !interrupted {
+                try? fm.removeItem(at: metaURL(for: url))
+            }
+            UIApplication.shared.isIdleTimerDisabled = false
 
             progress[url] = nil
             queue.removeFirst()

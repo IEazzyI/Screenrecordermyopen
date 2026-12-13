@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import CoreVideo
+import CoreImage
 import RifeMetal
 
 enum FrameInterpolator {
@@ -8,6 +9,8 @@ enum FrameInterpolator {
     /// Целевая частота кадров после достройки.
     struct Options {
         var targetFPS: Int
+        /// Увеличить до этой короткой стороны (0 — не увеличивать).
+        var upscaleShortSide: Int = 0
     }
 
     enum Failure: LocalizedError {
@@ -61,6 +64,7 @@ enum FrameInterpolator {
             asset: asset,
             destination: videoOnly,
             targetFPS: max(options.targetFPS, 1),
+            upscaleShortSide: options.upscaleShortSide,
             progress: progress
         )
 
@@ -108,16 +112,70 @@ enum FrameInterpolator {
         }
     }
 
+    // MARK: - Увеличение
+
+    private static func outputSize(width: Int, height: Int, upscaleShortSide: Int) -> (width: Int, height: Int) {
+        let shortSide = min(width, height)
+        guard upscaleShortSide > shortSide else { return (width, height) }
+        func even(_ v: Double) -> Int { max(2, Int((v / 2).rounded()) * 2) }
+        let scale = Double(upscaleShortSide) / Double(shortSide)
+        return (even(Double(width) * scale), even(Double(height) * scale))
+    }
+
+    /// Lanczos + лёгкая резкость; результат кладётся в буфер из пула кодировщика.
+    private static func upscale(
+        _ buffer: CVPixelBuffer,
+        to size: (width: Int, height: Int),
+        adaptor: AVAssetWriterInputPixelBufferAdaptor,
+        context: CIContext
+    ) throws -> CVPixelBuffer {
+        guard let pool = adaptor.pixelBufferPool else {
+            throw Failure.writer("Нет пула буферов кодировщика.")
+        }
+        var created: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created) == kCVReturnSuccess,
+              let output = created else {
+            throw Failure.writer("Не удалось выделить буфер кадра.")
+        }
+
+        let source = CIImage(cvPixelBuffer: buffer)
+        let scaleX = Double(size.width) / Double(CVPixelBufferGetWidth(buffer))
+        let scaleY = Double(size.height) / Double(CVPixelBufferGetHeight(buffer))
+
+        var image = source
+        if let lanczos = CIFilter(name: "CILanczosScaleTransform") {
+            lanczos.setValue(source, forKey: kCIInputImageKey)
+            lanczos.setValue(scaleY, forKey: kCIInputScaleKey)
+            lanczos.setValue(scaleX / scaleY, forKey: kCIInputAspectRatioKey)
+            image = lanczos.outputImage ?? source
+        }
+        if let sharpen = CIFilter(name: "CISharpenLuminance") {
+            sharpen.setValue(image, forKey: kCIInputImageKey)
+            sharpen.setValue(0.4, forKey: kCIInputSharpnessKey)
+            image = sharpen.outputImage ?? image
+        }
+
+        context.render(
+            image.cropped(to: CGRect(x: 0, y: 0, width: size.width, height: size.height)),
+            to: output
+        )
+        return output
+    }
+
     // MARK: - RIFE обработка
 
     private static func renderVideo(
         asset: AVURLAsset,
         destination: URL,
         targetFPS: Int,
+        upscaleShortSide: Int,
         progress: @escaping (Double) -> Void
     ) async throws {
 
         let outputFPS = Double(targetFPS)
+        let ciContext = CIContext()
+        var targetSize: (width: Int, height: Int) = (0, 0)
+        var needsUpscale = false
         let timescale = CMTimeScale(targetFPS * 1000)
 
         guard let track = try await asset.loadTracks(
@@ -182,7 +240,7 @@ enum FrameInterpolator {
         }
 
         func append(
-            _ buffer: CVPixelBuffer,
+            _ rawBuffer: CVPixelBuffer,
             at time: CMTime
         ) async throws {
 
@@ -191,6 +249,10 @@ enum FrameInterpolator {
                   let adaptor else {
                 throw Failure.writer("Видеозапись не инициализирована.")
             }
+
+            let buffer = needsUpscale
+                ? try upscale(rawBuffer, to: targetSize, adaptor: adaptor, context: ciContext)
+                : rawBuffer
 
             while !videoInput.isReadyForMoreMediaData {
 
@@ -235,13 +297,23 @@ enum FrameInterpolator {
             // Первый кадр: создаём кодировщик и загружаем RIFE.
             if writer == nil {
 
-                let width = CVPixelBufferGetWidth(frame)
-                let height = CVPixelBufferGetHeight(frame)
+                let sourceWidth = CVPixelBufferGetWidth(frame)
+                let sourceHeight = CVPixelBufferGetHeight(frame)
 
+                targetSize = outputSize(
+                    width: sourceWidth,
+                    height: sourceHeight,
+                    upscaleShortSide: upscaleShortSide
+                )
+                needsUpscale = targetSize.width != sourceWidth || targetSize.height != sourceHeight
+                let width = targetSize.width
+                let height = targetSize.height
+
+                let pixelRatio = Double(width * height) / Double(sourceWidth * sourceHeight)
                 let bitrate = Int(
                     min(
-                        max(sourceRate * 2, 8_000_000),
-                        60_000_000
+                        max(Double(sourceRate) * 2 * pixelRatio, 8_000_000),
+                        100_000_000
                     )
                 )
 
@@ -301,9 +373,10 @@ enum FrameInterpolator {
                     )
                 )
 
+                // Нейросеть работает в исходном размере, увеличение — на выходе.
                 let rifeStream = try rife.makeStream(
-                    width: width,
-                    height: height
+                    width: sourceWidth,
+                    height: sourceHeight
                 )
 
                 // Первый push только заполняет кэш модели.

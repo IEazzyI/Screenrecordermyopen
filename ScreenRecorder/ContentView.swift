@@ -228,7 +228,15 @@ struct ContentView: View {
                     ForEach(RecordingSettings.interpolationFPSOptions, id: \.self) { Text("\($0) FPS").tag($0) }
                 }
             }
-            Text("Кадры достраиваются автоматически после остановки записи до выбранной частоты.")
+            divider
+            row("Upscale", icon: "arrow.up.left.and.arrow.down.right") {
+                Picker("", selection: settings.upscaleShortSide) {
+                    ForEach(RecordingSettings.upscaleOptions, id: \.self) {
+                        Text(RecordingSettings.upscaleTitle($0)).tag($0)
+                    }
+                }
+            }
+            Text("После остановки записи кадры достраиваются до выбранной частоты, а картинка при желании увеличивается (например, 480p → 1080p). Во время обработки держи приложение открытым: в фоне iOS не даёт использовать видеокарту.")
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.55))
                 .padding(14)
