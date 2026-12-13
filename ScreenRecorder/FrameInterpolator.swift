@@ -305,7 +305,7 @@ enum FrameInterpolator {
                 case .balanced:
                     rife = try RifeInterpolator(configuration: .bundled(qualityTier: .balanced))
                 case .best:
-                    rife = try RifeInterpolator(configuration: .bundled(qualityTier: .quality))
+                    rife = try RifeInterpolator(configuration: .bundled(qualityTier: .balanced))
                 }
 
                 let rifeStream = try rife.makeStream(
@@ -587,4 +587,22 @@ enum FrameInterpolator {
             )
         }
     }
+}
+
+// PROBE
+enum Probe {
+    static let pbest: RifeQualityTier = .best
+    static let phigh: RifeQualityTier = .high
+    static let pmax: RifeQualityTier = .max
+    static let pmaximum: RifeQualityTier = .maximum
+    static let phighQuality: RifeQualityTier = .highQuality
+    static let pultra: RifeQualityTier = .ultra
+    static let pquality: RifeQualityTier = .quality
+    static let paccurate: RifeQualityTier = .accurate
+    static let pdetailed: RifeQualityTier = .detailed
+    static let pslow: RifeQualityTier = .slow
+    static let pfine: RifeQualityTier = .fine
+    static let pextreme: RifeQualityTier = .extreme
+    static let ppremium: RifeQualityTier = .premium
+    static let phq: RifeQualityTier = .hq
 }
