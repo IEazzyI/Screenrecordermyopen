@@ -71,7 +71,7 @@ struct ContentView: View {
     @State private var selected: Recording?
     @State private var pickedItem: PhotosPickerItem?
     @State private var request: JobRequest?
-    @State private var photoJob: RecordingStore.Job?
+    @State private var photoFPS: Int?
     @State private var pulse = false
 
     private var settings: Binding<RecordingSettings> { $settingsStore.settings }
@@ -86,7 +86,6 @@ struct ContentView: View {
                     recordButton
                     settingsCard
                     frameRateCard
-                    upscaleCard
                     recordingsSection
                 }
                 .padding(.horizontal, 16)
@@ -96,7 +95,7 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
         .sheet(item: $request) { req in
-            PickRecordingSheet(job: req.job, pickedItem: $pickedItem) { photoJob = req.job }
+            PickRecordingSheet(fps: req.fps, pickedItem: $pickedItem) { photoFPS = req.fps }
                 .environmentObject(store)
         }
         .sheet(item: $selected) { recording in
@@ -121,7 +120,7 @@ struct ContentView: View {
             guard let item else { return }
             Task {
                 if let video = try? await item.loadTransferable(type: PickedVideo.self) {
-                    store.importVideo(video.url, job: photoJob ?? .frames(settingsStore.settings.interpolationFPS))
+                    store.importVideo(video.url, fps: photoFPS ?? settingsStore.settings.interpolationFPS)
                 } else {
                     store.message = "Не удалось загрузить видео из «Фото»."
                 }
@@ -228,9 +227,9 @@ struct ContentView: View {
         .padding(.vertical, 6)
     }
 
-    private func processButton(_ title: String, job: RecordingStore.Job) -> some View {
+    private func processButton(_ title: String, fps: Int) -> some View {
         Button {
-            request = JobRequest(job: job)
+            request = JobRequest(fps: fps)
         } label: {
             Text(title)
                 .font(.subheadline.weight(.semibold))
@@ -251,35 +250,11 @@ struct ContentView: View {
                     ForEach(RecordingSettings.interpolationFPSOptions, id: \.self) { Text("\($0) FPS").tag($0) }
                 }
             }
-            Text("Достраивает кадры до выбранной частоты. После записи это происходит само, а здесь можно запустить для любого видео.")
+            Text("Достраивает кадры до выбранной частоты. После записи это происходит само, а здесь можно запустить для любого видео. Скорость обработки зависит от вашего устройства. Держи приложение открытым: в фоне iOS не даёт использовать видеокарту.")
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.55))
                 .padding(14)
-            processButton("Обработать кадры", job: .frames(settingsStore.settings.interpolationFPS))
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glass()
-    }
-
-    private var upscaleCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            row("Upscale", icon: "arrow.up.left.and.arrow.down.right") {
-                Picker("", selection: settings.upscaleShortSide) {
-                    ForEach(RecordingSettings.upscaleOptions, id: \.self) {
-                        Text(RecordingSettings.upscaleTitle($0)).tag($0)
-                    }
-                }
-            }
-            Text("Увеличивает картинку до выбранного качества (например, 480p → 1080p). Работает отдельно от достройки кадров.")
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.55))
-                .padding(14)
-            processButton("Увеличить качество", job: .upscale(settingsStore.settings.upscaleShortSide))
-            Text("Скорость обработки зависит от вашего устройства. Держи приложение открытым: в фоне iOS не даёт использовать видеокарту.")
-                .font(.footnote)
-                .foregroundStyle(.white.opacity(0.6))
-                .padding(.horizontal, 14)
-                .padding(.bottom, 14)
+            processButton("Обработать кадры", fps: settingsStore.settings.interpolationFPS)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .glass()
@@ -331,11 +306,8 @@ struct ContentView: View {
         .buttonStyle(PressStyle())
         .disabled(value != nil)
         .contextMenu {
-            Button { store.run(recording, job: .frames(settingsStore.settings.interpolationFPS)) } label: {
+            Button { store.run(recording, fps: settingsStore.settings.interpolationFPS) } label: {
                 Label("Достроить кадры", systemImage: "wand.and.stars")
-            }
-            Button { store.run(recording, job: .upscale(settingsStore.settings.upscaleShortSide)) } label: {
-                Label("Увеличить качество", systemImage: "arrow.up.left.and.arrow.down.right")
             }
             Button(role: .destructive) { store.delete(recording) } label: {
                 Label("Удалить", systemImage: "trash")
@@ -422,23 +394,18 @@ private struct PlayerSheet: View {
 
 private struct JobRequest: Identifiable {
     let id = UUID()
-    let job: RecordingStore.Job
+    let fps: Int
 }
 
 /// Выбор видео для обработки: из списка записей или из «Фото».
 private struct PickRecordingSheet: View {
-    let job: RecordingStore.Job
+    let fps: Int
     @Binding var pickedItem: PhotosPickerItem?
     let onPhotos: () -> Void
     @EnvironmentObject private var store: RecordingStore
     @Environment(\.dismiss) private var dismiss
 
-    private var title: String {
-        switch job {
-        case .frames(let fps): return "Кадры до \(fps) FPS"
-        case .upscale(let side): return "Upscale до \(RecordingSettings.upscaleTitle(side))"
-        }
-    }
+    private var title: String { "Кадры до \(fps) FPS" }
 
     var body: some View {
         NavigationStack {
@@ -455,7 +422,7 @@ private struct PickRecordingSheet: View {
                     }
                     ForEach(store.recordings) { recording in
                         Button {
-                            store.run(recording, job: job)
+                            store.run(recording, fps: fps)
                             dismiss()
                         } label: {
                             Text(recording.name)

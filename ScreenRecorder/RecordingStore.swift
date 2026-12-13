@@ -45,21 +45,8 @@ final class RecordingStore: ObservableObject {
         load()
     }
 
-    /// Отдельная задача обработки: либо достройка кадров, либо увеличение картинки.
-    enum Job {
-        case frames(Int)
-        case upscale(Int)
-
-        var options: FrameInterpolator.Options {
-            switch self {
-            case .frames(let fps): return .init(targetFPS: fps, upscaleShortSide: 0)
-            case .upscale(let side): return .init(targetFPS: 0, upscaleShortSide: side)
-            }
-        }
-    }
-
     /// Добавляет видео (например, выбранное из «Фото») в список и запускает обработку.
-    func importVideo(_ source: URL, job: Job) {
+    func importVideo(_ source: URL, fps: Int) {
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let destination = documents.appendingPathComponent("Imported-\(stamp).mp4")
         do {
@@ -69,16 +56,16 @@ final class RecordingStore: ObservableObject {
             return
         }
         load()
-        run(destination, job: job)
+        run(destination, fps: fps)
     }
 
     /// Ручной запуск обработки выбранной записи.
-    func run(_ recording: Recording, job: Job) {
-        run(recording.url, job: job)
+    func run(_ recording: Recording, fps: Int) {
+        run(recording.url, fps: fps)
     }
 
-    private func run(_ url: URL, job: Job) {
-        enqueue(url, options: job.options)
+    private func run(_ url: URL, fps: Int) {
+        enqueue(url, options: .init(targetFPS: fps))
     }
 
     func saveToPhotos(_ recording: Recording) async {
@@ -142,7 +129,7 @@ final class RecordingStore: ObservableObject {
                   meta.targetFPS > 0 else { continue }
             enqueue(
                 recording.url,
-                options: .init(targetFPS: meta.targetFPS, upscaleShortSide: meta.upscaleShortSide)
+                options: .init(targetFPS: meta.targetFPS)
             )
         }
     }
