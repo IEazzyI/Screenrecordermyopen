@@ -19,7 +19,7 @@ final class SettingsStore: ObservableObject {
 }
 
 /// Забирает готовые записи из общей папки расширения в Documents приложения
-/// (они видны в приложении «Файлы»), достраивает кадры до 60 FPS и управляет файлами.
+/// (они видны в приложении «Файлы»), достраивает кадры до выбранного FPS и управляет файлами.
 @MainActor
 final class RecordingStore: ObservableObject {
     @Published private(set) var recordings: [Recording] = []
@@ -29,6 +29,7 @@ final class RecordingStore: ObservableObject {
 
     private let fm = FileManager.default
     private var queue: [URL] = []
+    private var pendingOptions: [URL: FrameInterpolator.Options] = [:]
     private var isProcessing = false
     private var documents: URL { fm.urls(for: .documentDirectory, in: .userDomainMask)[0] }
 
@@ -44,13 +45,18 @@ final class RecordingStore: ObservableObject {
         load()
     }
 
-    /// Добавляет видео (например, выбранное из «Фото») в список и ставит его на достройку до 60 FPS.
+    /// Добавляет видео (например, выбранное из «Фото») в список и ставит его на достройку до выбранного FPS.
     func importVideo(_ source: URL) {
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let destination = documents.appendingPathComponent("Imported-\(stamp).mp4")
         do {
             try fm.moveItem(at: source, to: destination)
-            let meta = RecordingMeta(fps: 30, interpolateTo60: true)
+            let current = RecordingSettings.load()
+            let meta = RecordingMeta(
+                interpolate: true,
+                targetFPS: current.interpolationFPS,
+                upscaleShortSide: current.upscaleShortSide
+            )
             try JSONEncoder().encode(meta).write(to: metaURL(for: destination), options: .atomic)
         } catch {
             message = "Не удалось добавить видео: \(error.localizedDescription)"
@@ -59,9 +65,17 @@ final class RecordingStore: ObservableObject {
         refresh()
     }
 
-    /// Ручной запуск достройки до 60 FPS.
+    /// Ручной запуск достройки до выбранного FPS.
     func interpolate(_ recording: Recording) {
-        enqueue(recording.url)
+        let current = RecordingSettings.load()
+        enqueue(
+            recording.url,
+            options: .init(
+                interpolate: true,
+                targetFPS: current.interpolationFPS,
+                upscaleShortSide: current.upscaleShortSide
+            )
+        )
     }
 
     func saveToPhotos(_ recording: Recording) async {
@@ -122,20 +136,29 @@ final class RecordingStore: ObservableObject {
         for recording in recordings {
             guard let data = try? Data(contentsOf: metaURL(for: recording.url)),
                   let meta = try? JSONDecoder().decode(RecordingMeta.self, from: data),
-                  meta.interpolateTo60 else { continue }
-            enqueue(recording.url)
+                  meta.needsProcessing else { continue }
+            enqueue(
+                recording.url,
+                options: .init(
+                    interpolate: meta.interpolate,
+                    targetFPS: meta.targetFPS,
+                    upscaleShortSide: meta.upscaleShortSide
+                )
+            )
         }
     }
 
-    private func enqueue(_ url: URL) {
+    private func enqueue(_ url: URL, options: FrameInterpolator.Options) {
         guard progress[url] == nil else { return }
         queue.append(url)
+        pendingOptions[url] = options
         progress[url] = 0
         processNext()
     }
 
     private func processNext() {
         guard !isProcessing, let url = queue.first else { return }
+        let options = pendingOptions[url] ?? .init(interpolate: true, targetFPS: 60, upscaleShortSide: 0)
         isProcessing = true
 
         // Даём системе чуть времени, если пользователь свернёт приложение.
@@ -149,7 +172,7 @@ final class RecordingStore: ObservableObject {
             do {
                 try? fm.removeItem(at: temp)
                 try await Task.detached(priority: .userInitiated) {
-                    try await FrameInterpolator.interpolateTo60(source: url, destination: temp) { value in
+                    try await FrameInterpolator.process(source: url, destination: temp, options: options) { value in
                         Task { @MainActor in self.progress[url] = value }
                     }
                 }.value
@@ -163,6 +186,7 @@ final class RecordingStore: ObservableObject {
 
             progress[url] = nil
             queue.removeFirst()
+            pendingOptions[url] = nil
             isProcessing = false
             if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
             load()

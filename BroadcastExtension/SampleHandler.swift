@@ -119,7 +119,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard let finalURL else { return }
 
         // Сначала метаданные, потом сам файл: приложение ищет только .mp4.
-        let meta = RecordingMeta(fps: settings.fps, interpolateTo60: settings.interpolateTo60)
+        let meta = RecordingMeta(
+            interpolate: settings.interpolate,
+            targetFPS: settings.interpolationFPS,
+            upscaleShortSide: settings.upscaleShortSide
+        )
         let metaURL = finalURL.deletingPathExtension().appendingPathExtension("json")
         if let data = try? JSONEncoder().encode(meta) {
             try? data.write(to: metaURL, options: .atomic)

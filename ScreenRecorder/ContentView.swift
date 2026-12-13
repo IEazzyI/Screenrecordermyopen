@@ -2,6 +2,66 @@ import SwiftUI
 import AVKit
 import PhotosUI
 
+// MARK: - Стекло
+
+private struct GlassCard: ViewModifier {
+    var radius: CGFloat = 26
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+        } else {
+            content
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [.white.opacity(0.55), .white.opacity(0.08)],
+                                startPoint: .topLeading, endPoint: .bottomTrailing),
+                            lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
+        }
+    }
+}
+
+private extension View {
+    func glass(radius: CGFloat = 26) -> some View { modifier(GlassCard(radius: radius)) }
+}
+
+/// Живой фон: размытые цветные пятна медленно плывут.
+private struct AnimatedBackground: View {
+    var body: some View {
+        TimelineView(.animation) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            GeometryReader { proxy in
+                let w = proxy.size.width, h = proxy.size.height
+                ZStack {
+                    LinearGradient(
+                        colors: [Color(red: 0.07, green: 0.04, blue: 0.22), Color(red: 0.16, green: 0.07, blue: 0.38)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing)
+                    blob(.pink, size: w * 0.9, x: w * (0.25 + 0.15 * sin(t / 5)), y: h * (0.2 + 0.08 * cos(t / 4)))
+                    blob(.cyan, size: w * 1.0, x: w * (0.8 + 0.12 * cos(t / 6)), y: h * (0.55 + 0.1 * sin(t / 5)))
+                    blob(.purple, size: w * 0.8, x: w * (0.3 + 0.2 * sin(t / 7 + 1)), y: h * (0.9 + 0.05 * cos(t / 3)))
+                }
+                .frame(width: w, height: h)
+            }
+        }
+        .ignoresSafeArea()
+    }
+
+    private func blob(_ color: Color, size: CGFloat, x: CGFloat, y: CGFloat) -> some View {
+        Circle()
+            .fill(color.opacity(0.55))
+            .frame(width: size, height: size)
+            .blur(radius: 80)
+            .position(x: x, y: y)
+    }
+}
+
+// MARK: - Экран
+
 struct ContentView: View {
     @EnvironmentObject private var store: RecordingStore
     @EnvironmentObject private var settingsStore: SettingsStore
@@ -10,111 +70,46 @@ struct ContentView: View {
     @State private var trigger = PickerTrigger()
     @State private var selected: Recording?
     @State private var pickedItem: PhotosPickerItem?
+    @State private var pulse = false
+
+    private var settings: Binding<RecordingSettings> { $settingsStore.settings }
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    Button {
-                        trigger.fire()
-                    } label: {
-                        Label("Начать запись экрана", systemImage: "record.circle")
-                            .font(.headline)
-                            .foregroundStyle(.red)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .background(BroadcastPickerHost(trigger: trigger).frame(width: 1, height: 1).allowsHitTesting(false))
-                } footer: {
-                    Text("Выбери «Screen Recorder», при желании включи микрофон и нажми «Начать трансляцию». Остановить запись можно красной полоской в статус-баре или в Пункте управления.")
-                }
+        ZStack {
+            AnimatedBackground()
 
-                Section {
-                    Picker("Разрешение", selection: $settingsStore.settings.resolution) {
-                        ForEach(RecordingSettings.Resolution.allCases) { Text($0.title).tag($0) }
-                    }
-                    Picker("Битрейт", selection: $settingsStore.settings.bitrateMbps) {
-                        ForEach(RecordingSettings.bitrateOptions, id: \.self) { value in
-                            Text(value == 0 ? "Авто" : "\(value) Мбит/с").tag(value)
-                        }
-                    }
-                    Picker("Частота кадров", selection: $settingsStore.settings.fps) {
-                        ForEach(RecordingSettings.fpsOptions, id: \.self) { Text("\($0) FPS").tag($0) }
-                    }
-                    Toggle("Достроить до 60 FPS после записи", isOn: $settingsStore.settings.interpolateTo60)
-                } header: {
-                    Text("Настройки записи")
-                } footer: {
-                    Text("Применяются к следующей записи. Достройка приводит видео к ровным 60 FPS при любой исходной частоте (20, 24, 30 или рваной, с микрофризами): между кадрами добавляется их смесь, поэтому на быстром движении возможен лёгкий «призрак». Качество не станет выше настоящих 60 FPS.")
+            ScrollView {
+                VStack(spacing: 18) {
+                    header
+                    recordButton
+                    settingsCard
+                    if !Shared.hasGroup { fallbackCard }
+                    recordingsSection
                 }
-
-                if !Shared.hasGroup {
-                    Section {
-                        Text(Shared.diagnostics)
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
-                        PhotosPicker(selection: $pickedItem, matching: .videos) {
-                            Label("Достроить видео из «Фото» до 60 FPS", systemImage: "wand.and.stars")
-                        }
-                    }
-                }
-
-                Section("Записи") {
-                    if store.recordings.isEmpty {
-                        Text("Пока пусто")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(store.recordings) { recording in
-                        Button { selected = recording } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(recording.name).foregroundStyle(.primary)
-                                if let value = store.progress[recording.url] {
-                                    ProgressView(value: value)
-                                    Text("Достраиваю до 60 FPS… \(Int(value * 100))%")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    Text("\(recording.date.formatted(date: .abbreviated, time: .shortened)) · \(Self.sizeText(recording.size))")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .disabled(store.progress[recording.url] != nil)
-                        .contextMenu {
-                            Button {
-                                store.interpolate(recording)
-                            } label: {
-                                Label("Достроить до 60 FPS", systemImage: "wand.and.stars")
-                            }
-                        }
-                        .swipeActions {
-                            Button(role: .destructive) { store.delete(recording) } label: {
-                                Label("Удалить", systemImage: "trash")
-                            }
-                        }
-                    }
-                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .animation(.spring(response: 0.5, dampingFraction: 0.82), value: settingsStore.settings.interpolate)
+                .animation(.spring(response: 0.5, dampingFraction: 0.82), value: store.recordings)
             }
-            .navigationTitle("Screen Recorder")
-            .sheet(item: $selected) { recording in
-                PlayerSheet(recording: recording)
-                    .environmentObject(store)
-            }
-            .alert("", isPresented: Binding(
-                get: { store.message != nil },
-                set: { if !$0 { store.message = nil } }
-            )) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(store.message ?? "")
-            }
+        }
+        .preferredColorScheme(.dark)
+        .sheet(item: $selected) { recording in
+            PlayerSheet(recording: recording).environmentObject(store)
+        }
+        .alert("", isPresented: Binding(
+            get: { store.message != nil },
+            set: { if !$0 { store.message = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(store.message ?? "")
         }
         .onAppear {
             store.refresh()
-            // Без общей папки расширение пишет прямо в «Фото», поэтому просим доступ заранее.
             if !Shared.hasGroup {
                 PHPhotoLibrary.requestAuthorization(for: .addOnly) { _ in }
             }
+            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) { pulse = true }
         }
         .onChange(of: pickedItem) { item in
             guard let item else { return }
@@ -132,8 +127,225 @@ struct ContentView: View {
         }
     }
 
-    private static func sizeText(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    // MARK: Части
+
+    private var header: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Visual")
+                    .font(.system(size: 34, weight: .bold, design: .rounded))
+                Text("Screen Recorder")
+                    .font(.system(size: 20, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+            Spacer()
+        }
+        .padding(.top, 8)
+    }
+
+    private var recordButton: some View {
+        Button {
+            trigger.fire()
+        } label: {
+            VStack(spacing: 14) {
+                ZStack {
+                    Circle()
+                        .fill(Color.red.opacity(0.25))
+                        .frame(width: 120, height: 120)
+                        .scaleEffect(pulse ? 1.18 : 0.94)
+                    Circle()
+                        .fill(LinearGradient(colors: [Color(red: 1, green: 0.35, blue: 0.4), .red],
+                                             startPoint: .top, endPoint: .bottom))
+                        .frame(width: 84, height: 84)
+                        .shadow(color: .red.opacity(0.6), radius: 18)
+                    Image(systemName: "record.circle")
+                        .font(.system(size: 38, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                Text("Начать запись экрана")
+                    .font(.headline)
+                Text("Выбери «Visual Screen Recorder» и нажми «Начать трансляцию». Остановить можно красной полоской в статус-баре.")
+                    .font(.footnote)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.white.opacity(0.65))
+                    .padding(.horizontal, 12)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 22)
+            .glass(radius: 32)
+        }
+        .buttonStyle(PressStyle())
+        .background(BroadcastPickerHost(trigger: trigger).frame(width: 1, height: 1).allowsHitTesting(false))
+    }
+
+    private var settingsCard: some View {
+        VStack(spacing: 0) {
+            row("Разрешение", icon: "rectangle.dashed") {
+                Picker("", selection: settings.resolution) {
+                    ForEach(RecordingSettings.Resolution.allCases) { Text($0.title).tag($0) }
+                }
+            }
+            divider
+            row("Битрейт", icon: "speedometer") {
+                Picker("", selection: settings.bitrateMbps) {
+                    ForEach(RecordingSettings.bitrateOptions, id: \.self) { value in
+                        Text(value == 0 ? "Авто" : "\(value) Мбит/с").tag(value)
+                    }
+                }
+            }
+            divider
+            row("Частота записи", icon: "gauge.with.dots.needle.67percent") {
+                Picker("", selection: settings.fps) {
+                    ForEach(RecordingSettings.fpsOptions, id: \.self) { Text("\($0) FPS").tag($0) }
+                }
+            }
+            divider
+            HStack {
+                Label("Достроить кадры", systemImage: "wand.and.stars")
+                Spacer()
+                Toggle("", isOn: settings.interpolate).labelsHidden()
+            }
+            .padding(14)
+
+            if settingsStore.settings.interpolate {
+                divider
+                row("Достроить до", icon: "forward.frame") {
+                    Picker("", selection: settings.interpolationFPS) {
+                        ForEach(RecordingSettings.interpolationFPSOptions, id: \.self) { Text("\($0) FPS").tag($0) }
+                    }
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            divider
+            row("Увеличить после записи", icon: "arrow.up.left.and.arrow.down.right") {
+                Picker("", selection: settings.upscaleShortSide) {
+                    ForEach(RecordingSettings.upscaleOptions, id: \.self) {
+                        Text(RecordingSettings.upscaleTitle($0)).tag($0)
+                    }
+                }
+            }
+            Text("Настройки применяются к следующей записи. Выше экрана устройства запись не растёт — для этого служит «Увеличить после записи» (например, 720p → 1080p). Частоты 70–120 доступны только как цель достройки: система записывает не больше 60 кадров/с.")
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.55))
+                .padding(14)
+        }
+        .glass()
+    }
+
+    private var divider: some View {
+        Divider().overlay(Color.white.opacity(0.12)).padding(.leading, 14)
+    }
+
+    private func row<P: View>(_ title: String, icon: String, @ViewBuilder picker: () -> P) -> some View {
+        HStack {
+            Label(title, systemImage: icon)
+            Spacer()
+            picker().pickerStyle(.menu).tint(.white)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+    }
+
+    private var fallbackCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(Shared.diagnostics)
+                .font(.footnote)
+                .foregroundStyle(.orange)
+            PhotosPicker(selection: $pickedItem, matching: .videos) {
+                Label("Обработать видео из «Фото»", systemImage: "photo.on.rectangle.angled")
+                    .font(.subheadline.weight(.semibold))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .glass()
+    }
+
+    private var recordingsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Записи")
+                .font(.title3.bold())
+                .padding(.leading, 4)
+            if store.recordings.isEmpty {
+                Text("Пока пусто")
+                    .foregroundStyle(.white.opacity(0.6))
+                    .frame(maxWidth: .infinity)
+                    .padding(24)
+                    .glass()
+            }
+            ForEach(store.recordings) { recording in
+                recordingCard(recording)
+                    .transition(.scale.combined(with: .opacity))
+            }
+        }
+    }
+
+    private func recordingCard(_ recording: Recording) -> some View {
+        let value = store.progress[recording.url]
+        return Button { selected = recording } label: {
+            HStack(spacing: 12) {
+                Thumbnail(url: recording.url)
+                    .frame(width: 64, height: 64)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(recording.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    if let value {
+                        ProgressView(value: value).tint(.cyan)
+                        Text("Обрабатываю… \(Int(value * 100))%")
+                            .font(.caption).foregroundStyle(.white.opacity(0.6))
+                    } else {
+                        Text("\(recording.date.formatted(date: .abbreviated, time: .shortened)) · \(ByteCountFormatter.string(fromByteCount: recording.size, countStyle: .file))")
+                            .font(.caption).foregroundStyle(.white.opacity(0.6))
+                    }
+                }
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.white.opacity(0.4))
+            }
+            .padding(12)
+            .glass(radius: 22)
+        }
+        .buttonStyle(PressStyle())
+        .disabled(value != nil)
+        .contextMenu {
+            Button { store.interpolate(recording) } label: {
+                Label("Обработать (достроить / увеличить)", systemImage: "wand.and.stars")
+            }
+            Button(role: .destructive) { store.delete(recording) } label: {
+                Label("Удалить", systemImage: "trash")
+            }
+        }
+    }
+}
+
+private struct PressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(.spring(response: 0.3, dampingFraction: 0.7), value: configuration.isPressed)
+    }
+}
+
+private struct Thumbnail: View {
+    let url: URL
+    @State private var image: UIImage?
+
+    var body: some View {
+        ZStack {
+            Color.white.opacity(0.1)
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
+                Image(systemName: "play.rectangle").foregroundStyle(.white.opacity(0.5))
+            }
+        }
+        .task(id: url) {
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 240, height: 240)
+            if let cg = try? generator.copyCGImage(at: .zero, actualTime: nil) {
+                image = UIImage(cgImage: cg)
+            }
+        }
     }
 }
 

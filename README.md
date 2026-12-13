@@ -23,7 +23,7 @@ ScreenRecorder/                приложение (SwiftUI)
 3. Если меняешь `com.ieazzyi` на свой идентификатор, замени его во всех трех местах: `project.yml`, `Shared/Shared.swift` (`appGroup`, `extensionBundleID`).
 4. Сгенерируй проект: `xcodegen generate`
 5. Открой `ScreenRecorder.xcodeproj`, подключи iPhone и запусти схему `ScreenRecorder`.
-6. Если Xcode ругается на App Group, в Signing & Capabilities у обоих таргетов (приложение и расширение) должна быть включена группа `group.com.ieazzyi.screenrecorder`.
+6. Если Xcode ругается на App Group, в Signing & Capabilities у обоих таргетов (приложение и расширение) должна быть включена группа `group.com.visualsreenrecorder.workaholic`.
 
 ## Использование
 
@@ -52,4 +52,4 @@ ScreenRecorder/                приложение (SwiftUI)
 
 Workflow `.github/workflows/build-ipa.yml` собирает неподписанный IPA на GitHub Actions при каждом пуше в `main` (или вручную: Actions → Build IPA → Run workflow). Готовый файл `ScreenRecorder.ipa` лежит в артефактах запуска.
 
-IPA не подписан Apple, его нужно установить через TrollStore либо подписать своим сертификатом (Sideloadly, AltStore и т.п.). Для записи нужна App Group `group.com.ieazzyi.screenrecorder`: TrollStore сохраняет её из entitlements в бинарниках, а при подписи обычным (бесплатным) Apple ID App Groups недоступны, и расширение записи работать не будет.
+IPA не подписан Apple, его нужно установить через TrollStore либо подписать своим сертификатом (Sideloadly, AltStore и т.п.). Для записи нужна App Group `group.com.visualsreenrecorder.workaholic`: TrollStore сохраняет её из entitlements в бинарниках, а при подписи обычным (бесплатным) Apple ID App Groups недоступны, и расширение записи работать не будет.

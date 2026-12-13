@@ -6,8 +6,8 @@ import Foundation
 /// поэтому группа определяется на лету: перебираем кандидатов (из встроенного профиля подписи и по bundle id)
 /// и берём первую, к которой реально есть доступ.
 enum Shared {
-    static let defaultAppGroup = "group.com.ieazzyi.screenrecorder"
-    static let defaultExtensionBundleID = "com.ieazzyi.screenrecorder.broadcast"
+    static let defaultAppGroup = "group.com.visualsreenrecorder.workaholic"
+    static let defaultExtensionBundleID = "com.visualsreenrecorder.workaholic.broadcast"
 
     // MARK: - App Group
 
@@ -75,7 +75,7 @@ enum Shared {
 
     /// Bundle id основного приложения (из расширения отрезаем последний компонент).
     private static var appBundleID: String {
-        let id = Bundle.main.bundleIdentifier ?? "com.ieazzyi.screenrecorder"
+        let id = Bundle.main.bundleIdentifier ?? "com.visualsreenrecorder.workaholic"
         guard Bundle.main.bundlePath.hasSuffix(".appex") else { return id }
         return id.split(separator: ".").dropLast().joined(separator: ".")
     }
