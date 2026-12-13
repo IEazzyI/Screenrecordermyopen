@@ -164,9 +164,9 @@ final class RecordingStore: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = true
 
         let started = Date()
-        let sourceDuration = AVURLAsset(url: url).duration.seconds
 
         Task {
+            let sourceDuration = (try? await AVURLAsset(url: url).load(.duration).seconds) ?? 0
             var interrupted = false
             let temp = fm.temporaryDirectory.appendingPathComponent("out-\(UUID().uuidString).mp4")
             do {
