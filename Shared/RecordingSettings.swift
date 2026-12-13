@@ -75,7 +75,7 @@ struct RecordingSettings: Codable, Equatable {
         #if canImport(UIKit)
         if data == nil {
             data = UIPasteboard(
-                name: UIPasteboard.Name(pasteboardName),
+                name: name: UIPasteboard.Name(Self.pasteboardName),
                 create: false
             )?.string?.data(using: .utf8)
         }
@@ -105,7 +105,7 @@ struct RecordingSettings: Codable, Equatable {
         if Shared.settingsURL == nil,
            let text = String(data: data, encoding: .utf8) {
             UIPasteboard(
-                name: UIPasteboard.Name(pasteboardName),
+                name: UIPasteboard.Name(Self.pasteboardName),
                 create: true
             )?.string = text
         }
