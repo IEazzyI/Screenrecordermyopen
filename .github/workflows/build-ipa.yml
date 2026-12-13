@@ -1,4 +1,4 @@
-name: Build IPA
+name: Visual_screen_recorder
 on:
   push:
     branches: [main]
