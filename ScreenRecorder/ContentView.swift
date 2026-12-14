@@ -395,7 +395,7 @@ struct ContentView: View {
                     Text(recording.name).font(.subheadline.weight(.semibold)).lineLimit(1)
                     if let value {
                         ProgressView(value: value).tint(.red)
-                        Text("Обрабатываю… \(Int(value * 100))%")
+                        Text(store.status[recording.url] ?? "Обрабатываю…")
                             .font(.caption).foregroundStyle(.white.opacity(0.6))
                     } else {
                         Text("\(recording.date.formatted(date: .abbreviated, time: .shortened)) · \(ByteCountFormatter.string(fromByteCount: recording.size, countStyle: .file))")

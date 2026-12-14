@@ -26,6 +26,8 @@ final class RecordingStore: ObservableObject {
     @Published private(set) var recordings: [Recording] = []
     /// Прогресс достройки кадров по файлам (0...1).
     @Published private(set) var progress: [URL: Double] = [:]
+    /// Подпись о ходе обработки: стадия, процент и оставшееся время.
+    @Published private(set) var status: [URL: String] = [:]
     @Published var message: String?
 
     private let fm = FileManager.default
@@ -146,6 +148,7 @@ final class RecordingStore: ObservableObject {
         queue.append(url)
         pendingOptions[url] = options
         progress[url] = 0
+        status[url] = "Загружаю нейросеть…"
         processNext()
     }
 
@@ -173,7 +176,16 @@ final class RecordingStore: ObservableObject {
                 try? fm.removeItem(at: temp)
                 try await Task.detached(priority: .userInitiated) {
                     try await FrameInterpolator.process(source: url, destination: temp, options: options) { value in
-                        Task { @MainActor in self.progress[url] = value }
+                        Task { @MainActor in
+                            self.progress[url] = value
+                            let elapsed = Date().timeIntervalSince(started)
+                            var text = String(format: "Обрабатываю… %.1f%%", value * 100)
+                            if value > 0.003 {
+                                let left = Int(elapsed * (1 - value) / value)
+                                text += left >= 60 ? " · осталось ~\(left / 60) мин" : " · осталось ~\(max(left, 1)) с"
+                            }
+                            self.status[url] = text
+                        }
                     }
                 }.value
                 _ = try fm.replaceItemAt(url, withItemAt: temp)
@@ -197,6 +209,7 @@ final class RecordingStore: ObservableObject {
             UIApplication.shared.isIdleTimerDisabled = false
 
             progress[url] = nil
+            status[url] = nil
             queue.removeFirst()
             pendingOptions[url] = nil
             isProcessing = false
