@@ -20,6 +20,7 @@ final class SubscriptionStore: ObservableObject {
     @Published private(set) var expires: Date?
     @Published private(set) var autoRenew = false
     @Published private(set) var busy = false
+    @Published private(set) var trialAvailable = true
     @Published var error: String?
 
     /// Обработка разрешена: подписка активна или проверки ещё не включены.
@@ -48,6 +49,7 @@ final class SubscriptionStore: ObservableObject {
             expires = date
             active = status.active
             autoRenew = status.autoRenew
+            trialAvailable = status.trialAvailable ?? true
             defaults.set(date?.timeIntervalSince1970 ?? 0, forKey: "sub.expires")
             defaults.set(status.autoRenew, forKey: "sub.autoRenew")
         } catch {
@@ -72,6 +74,25 @@ final class SubscriptionStore: ObservableObject {
         }
     }
 
+    func startTrial() async {
+        await post("trial", body: ["device": deviceID], failure: "Пробный период недоступен")
+    }
+
+    func redeem(_ code: String) async {
+        await post("redeem", body: ["device": deviceID, "code": code], failure: "Промокод не подошёл")
+    }
+
+    private func post(_ path: String, body: [String: String], failure: String) async {
+        busy = true
+        defer { busy = false }
+        do {
+            _ = try await request(path, method: "POST", body: try JSONEncoder().encode(body))
+            await refresh()
+        } catch {
+            self.error = failure
+        }
+    }
+
     func cancelAutoRenew() async {
         busy = true
         defer { busy = false }
@@ -84,7 +105,7 @@ final class SubscriptionStore: ObservableObject {
         }
     }
 
-    private struct Status: Decodable { let active: Bool; let expires: Double; let autoRenew: Bool }
+    private struct Status: Decodable { let active: Bool; let expires: Double; let autoRenew: Bool; let trialAvailable: Bool? }
     private struct BuyReply: Decodable { let url: String }
 
     private func request(_ path: String, method: String, body: Data?) async throws -> Data {

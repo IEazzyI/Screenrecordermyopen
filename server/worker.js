@@ -91,6 +91,7 @@ export default {
         active: (sub.expires || 0) > Date.now(),
         expires: sub.expires || 0,
         autoRenew: !!(sub.autoRenew && sub.methodId),
+        trialAvailable: !sub.trialUsed,
       });
     }
 
@@ -108,6 +109,37 @@ export default {
         crypto.randomUUID()
       );
       return json({ url: payment.confirmation?.confirmation_url });
+    }
+
+    // Пробный период: один раз на устройство.
+    if (url.pathname === "/trial" && req.method === "POST") {
+      const { device } = await req.json();
+      if (!validDevice(device)) return json({ error: "bad device" }, 400);
+      const sub = await getSub(env, device);
+      if (sub.trialUsed) return json({ error: "trial_used" }, 409);
+      sub.trialUsed = true;
+      sub.expires = Math.max(Date.now(), sub.expires || 0) + Number(env.TRIAL_DAYS || 3) * DAY;
+      await putSub(env, device, sub);
+      return json({ ok: true });
+    }
+
+    // Промокод. Создать: в KV ключ promo:КОД, значение {"days":30,"uses":10}.
+    if (url.pathname === "/redeem" && req.method === "POST") {
+      const { device, code } = await req.json();
+      if (!validDevice(device) || typeof code !== "string") return json({ error: "bad request" }, 400);
+      const name = code.trim().toUpperCase();
+      const raw = await env.SUBS.get("promo:" + name);
+      if (!raw) return json({ error: "not_found" }, 404);
+      const promo = JSON.parse(raw);
+      if (!(promo.uses > 0)) return json({ error: "exhausted" }, 410);
+      const sub = await getSub(env, device);
+      if ((sub.codes || []).includes(name)) return json({ error: "already_used" }, 409);
+      promo.uses -= 1;
+      await env.SUBS.put("promo:" + name, JSON.stringify(promo));
+      sub.codes = [...(sub.codes || []), name];
+      sub.expires = Math.max(Date.now(), sub.expires || 0) + Number(promo.days || 30) * DAY;
+      await putSub(env, device, sub);
+      return json({ ok: true, days: promo.days });
     }
 
     if (url.pathname === "/cancel" && req.method === "POST") {

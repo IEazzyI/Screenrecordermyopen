@@ -71,6 +71,7 @@ struct ContentView: View {
     @State private var selected: Recording?
     @State private var pickedItem: PhotosPickerItem?
     @State private var request: JobRequest?
+    @State private var promoCode = ""
     @ObservedObject private var subscription = SubscriptionStore.shared
     @Environment(\.openURL) private var openURL
     @State private var photoFPS: Int?
@@ -302,6 +303,27 @@ struct ContentView: View {
                 }
                 .buttonStyle(PressStyle())
                 .disabled(subscription.busy)
+                if subscription.trialAvailable {
+                    Button("Попробовать 3 дня бесплатно") {
+                        Task { await subscription.startTrial() }
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .disabled(subscription.busy)
+                }
+                HStack {
+                    TextField("Промокод", text: $promoCode)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .padding(10)
+                        .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                    Button("Применить") {
+                        let code = promoCode
+                        promoCode = ""
+                        Task { await subscription.redeem(code) }
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .disabled(promoCode.trimmingCharacters(in: .whitespaces).isEmpty || subscription.busy)
+                }
             } else {
                 Text("Подписка пока не подключена: все функции доступны.")
                     .font(.caption).foregroundStyle(.white.opacity(0.6))
