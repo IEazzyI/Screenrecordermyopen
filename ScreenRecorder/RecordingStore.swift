@@ -215,4 +215,18 @@ final class RecordingStore: ObservableObject {
         // Битрейт результата — примерно вдвое выше исходного (так в обработчике).
         return (seconds, recording.size * 2)
     }
+
+    /// Короткий пример обработки (первые секунды) для сравнения «до/после». Не расходует подписку.
+    func preview(_ recording: Recording, fps: Int, seconds: Double = 3) async throws -> URL {
+        let output = fm.temporaryDirectory.appendingPathComponent("preview-\(UUID().uuidString).mp4")
+        let options = FrameInterpolator.Options(
+            targetFPS: fps,
+            quality: RecordingSettings.load().quality,
+            previewSeconds: seconds
+        )
+        try await Task.detached(priority: .userInitiated) {
+            try await FrameInterpolator.process(source: recording.url, destination: output, options: options) { _ in }
+        }.value
+        return output
+    }
 }

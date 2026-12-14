@@ -489,6 +489,7 @@ private struct PickRecordingSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selection: Set<URL> = []
     @State private var estimates: [URL: String] = [:]
+    @State private var previewing: Recording?
 
     private var title: String { "Кадры до \(fps) FPS" }
 
@@ -501,7 +502,7 @@ private struct PickRecordingSheet: View {
                     }
                     .simultaneousGesture(TapGesture().onEnded { onPhotos() })
                 }
-                Section("Записи (можно выбрать несколько)") {
+                Section("Записи (можно выбрать несколько; свайп влево — предпросмотр до/после)") {
                     if store.recordings.isEmpty {
                         Text("Пока пусто").foregroundStyle(.secondary)
                     }
@@ -526,6 +527,12 @@ private struct PickRecordingSheet: View {
                             }
                         }
                         .disabled(store.progress[recording.url] != nil)
+                        .swipeActions {
+                            Button { previewing = recording } label: {
+                                Label("До/после", systemImage: "rectangle.split.2x1")
+                            }
+                            .tint(.red)
+                        }
                         .task {
                             let e = await store.estimate(for: recording, fps: fps)
                             let size = ByteCountFormatter.string(fromByteCount: e.bytes, countStyle: .file)
@@ -555,6 +562,9 @@ private struct PickRecordingSheet: View {
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(item: $previewing) { recording in
+                BeforeAfterSheet(recording: recording, fps: fps).environmentObject(store)
+            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Закрыть") { dismiss() }
@@ -570,5 +580,82 @@ private struct PickRecordingSheet: View {
     private static func format(_ seconds: Double) -> String {
         let total = Int(seconds.rounded())
         return total >= 60 ? "\(total / 60) мин \(total % 60) с" : "\(max(total, 1)) с"
+    }
+}
+
+/// Сравнение: первые 3 секунды записи без обработки и после достройки.
+private struct BeforeAfterSheet: View {
+    let recording: Recording
+    let fps: Int
+    @EnvironmentObject private var store: RecordingStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var before: AVPlayer?
+    @State private var after: AVPlayer?
+    @State private var failure: String?
+    @State private var observers: [NSObjectProtocol] = []
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                if let before, let after {
+                    HStack(spacing: 8) {
+                        pane("До", before)
+                        pane("После · \(fps) FPS", after)
+                    }
+                    .padding(.horizontal, 8)
+                } else if let failure {
+                    Text(failure).foregroundStyle(.red).padding()
+                } else {
+                    ProgressView("Готовлю пример (3 с)…")
+                }
+                Text("Сравни плавность: показаны первые секунды записи.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            .navigationTitle("До / после")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("Закрыть") { dismiss() }
+                }
+            }
+        }
+        .task { await prepare() }
+        .onDisappear {
+            before?.pause(); after?.pause()
+            observers.forEach { NotificationCenter.default.removeObserver($0) }
+        }
+    }
+
+    private func pane(_ title: String, _ player: AVPlayer) -> some View {
+        VStack {
+            Text(title).font(.caption.weight(.semibold))
+            VideoPlayer(player: player)
+                .frame(maxHeight: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private func prepare() async {
+        do {
+            let url = try await store.preview(recording, fps: fps)
+            let a = AVPlayer(url: recording.url)
+            let b = AVPlayer(url: url)
+            a.currentItem?.forwardPlaybackEndTime = CMTime(seconds: 3, preferredTimescale: 600)
+            for player in [a, b] {
+                guard let item = player.currentItem else { continue }
+                let token = NotificationCenter.default.addObserver(
+                    forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
+                ) { _ in
+                    // Оба ролика перезапускаются вместе.
+                    a.seek(to: .zero); b.seek(to: .zero)
+                    a.play(); b.play()
+                }
+                observers.append(token)
+            }
+            before = a; after = b
+            a.play(); b.play()
+        } catch {
+            failure = "Не удалось сделать пример: \(error.localizedDescription)"
+        }
     }
 }

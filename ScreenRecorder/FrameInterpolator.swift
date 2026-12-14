@@ -9,6 +9,8 @@ enum FrameInterpolator {
     struct Options {
         var targetFPS: Int
         var quality: RecordingSettings.Quality = .balanced
+        /// Если задано — обрабатывается только начало видео этой длины, без звука (для предпросмотра).
+        var previewSeconds: Double?
     }
 
     enum Failure: LocalizedError {
@@ -63,8 +65,15 @@ enum FrameInterpolator {
             destination: videoOnly,
             targetFPS: max(options.targetFPS, 1),
             quality: options.quality,
+            previewSeconds: options.previewSeconds,
             progress: progress
         )
+
+        if options.previewSeconds != nil {
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(at: videoOnly, to: destination)
+            return
+        }
 
         try await muxAudio(
             video: videoOnly,
@@ -117,6 +126,7 @@ enum FrameInterpolator {
         destination: URL,
         targetFPS: Int,
         quality: RecordingSettings.Quality,
+        previewSeconds: Double?,
         progress: @escaping (Double) -> Void
     ) async throws {
 
@@ -133,7 +143,7 @@ enum FrameInterpolator {
         let sourceRate = try await track.load(.estimatedDataRate)
         let sourceRange = try await track.load(.timeRange)
 
-        let duration = max(sourceRange.duration.seconds, 0.001)
+        let duration = max(min(sourceRange.duration.seconds, previewSeconds ?? .infinity), 0.001)
 
         let targetFrameCount = Int(
             ceil(duration * outputFPS)
@@ -154,6 +164,13 @@ enum FrameInterpolator {
         }
 
         reader.add(readerOutput)
+
+        if let previewSeconds {
+            reader.timeRange = CMTimeRange(
+                start: sourceRange.start,
+                duration: CMTime(seconds: previewSeconds, preferredTimescale: 600)
+            )
+        }
 
         try? FileManager.default.removeItem(at: destination)
 
