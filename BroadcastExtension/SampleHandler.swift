@@ -155,9 +155,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 AVVideoMaxKeyFrameIntervalKey: max(settings.fps, 1) * 2,
                 // Без B-кадров кодировщик не копит задержку и не роняет кадры.
                 AVVideoAllowFrameReorderingKey: false,
-                AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC,
-                // Пики не выше 2× от среднего битрейта: поток ровнее.
-                AVVideoDataRateLimitsKey: [bitrate * 2 / 8, 1]
+                AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC
             ]
         ])
         video.expectsMediaDataInRealTime = true
