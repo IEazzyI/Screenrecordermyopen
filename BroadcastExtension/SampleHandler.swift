@@ -137,7 +137,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         guard let writer = try? AVAssetWriter(url: tempURL, fileType: .mp4) else { return false }
 
-        let bitrate = settings.bitrateMbps > 0 ? settings.bitrateMbps * 1_000_000 : width * height * 3
+        // Авто-битрейт зависит от числа пикселей и частоты кадров: в быстрых сценах
+        // низкого битрейта не хватает, и картинка «мылится».
+        let autoBitrate = min(max(Int(Double(width * height) * Double(max(settings.fps, 1)) * 0.15), 12_000_000), 60_000_000)
+        let bitrate = settings.bitrateMbps > 0 ? settings.bitrateMbps * 1_000_000 : autoBitrate
 
         let video = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264,
@@ -147,7 +150,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
             AVVideoCompressionPropertiesKey: [
                 AVVideoAverageBitRateKey: bitrate,
                 AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-                AVVideoExpectedSourceFrameRateKey: settings.fps
+                AVVideoExpectedSourceFrameRateKey: settings.fps,
+                // Ключевой кадр раз в 2 секунды: качество быстро восстанавливается после рывков.
+                AVVideoMaxKeyFrameIntervalKey: max(settings.fps, 1) * 2,
+                // Без B-кадров кодировщик не копит задержку и не роняет кадры.
+                AVVideoAllowFrameReorderingKey: false,
+                AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC,
+                // Пики не выше 2× от среднего битрейта: поток ровнее.
+                AVVideoDataRateLimitsKey: [bitrate * 2 / 8, 1]
             ]
         ])
         video.expectsMediaDataInRealTime = true
