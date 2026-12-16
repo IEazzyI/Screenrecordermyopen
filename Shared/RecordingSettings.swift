@@ -109,7 +109,7 @@ struct RecordingSettings: Codable, Equatable {
     /// Целевая частота кадров после достройки (нейросеть RIFE, достройка всегда включена).
     var interpolationFPS: Int = 120
     /// Качество нейросети: скорость против точности.
-    var quality: Quality = .fast
+    var quality: Quality = .balanced
 
     init() {}
 
@@ -125,7 +125,7 @@ struct RecordingSettings: Codable, Equatable {
         useHEVC = try c.decodeIfPresent(Bool.self, forKey: .useHEVC) ?? false
         fps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? 60
         interpolationFPS = try c.decodeIfPresent(Int.self, forKey: .interpolationFPS) ?? 120
-        quality = try c.decodeIfPresent(Quality.self, forKey: .quality) ?? .fast
+        quality = try c.decodeIfPresent(Quality.self, forKey: .quality) ?? .balanced
     }
 
     func encode(to encoder: Encoder) throws {

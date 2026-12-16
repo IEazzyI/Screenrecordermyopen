@@ -363,11 +363,6 @@ struct ContentView: View {
                     ForEach(RecordingSettings.Quality.allCases) { Text($0.title).tag($0) }
                 }
             }
-            Text("«Баланс» и «Максимум» намного тяжелее «Быстро»: на видео в полном разрешении экрана могут идти очень долго. Для длинных записей выбирай «Быстро».")
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.55))
-                .padding(.horizontal, 14)
-                .padding(.top, 10)
             Text("Достраивает кадры до выбранной частоты. После записи это происходит само, а здесь можно запустить для любого видео. Скорость обработки зависит от вашего устройства. Держи приложение открытым: в фоне iOS не даёт использовать видеокарту.")
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.55))
