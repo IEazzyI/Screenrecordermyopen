@@ -1,6 +1,7 @@
 import ReplayKit
 import AVFoundation
 import Photos
+import VideoToolbox
 
 /// Расширение записи экрана: получает кадры и звук от системы и пишет их в MP4.
 /// Если есть общая папка App Group, файл кладётся туда; иначе сохраняется прямо в «Фото».
@@ -139,24 +140,30 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         // Авто-битрейт зависит от числа пикселей и частоты кадров: в быстрых сценах
         // низкого битрейта не хватает, и картинка «мылится».
-        let autoBitrate = min(max(Int(Double(width * height) * Double(max(settings.fps, 1)) * 0.15), 12_000_000), 60_000_000)
+        let autoBitrate = min(max(Int(Double(width * height) * Double(max(settings.fps, 1)) * 0.2), 16_000_000), 80_000_000)
         let bitrate = settings.bitrateMbps > 0 ? settings.bitrateMbps * 1_000_000 : autoBitrate
 
+        var compression: [String: Any] = [
+            AVVideoAverageBitRateKey: bitrate,
+            AVVideoExpectedSourceFrameRateKey: settings.fps,
+            // Ключевой кадр раз в 2 секунды: качество быстро восстанавливается после рывков.
+            AVVideoMaxKeyFrameIntervalKey: max(settings.fps, 1) * 2,
+            // Без B-кадров кодировщик не копит задержку и не роняет кадры.
+            AVVideoAllowFrameReorderingKey: false
+        ]
+        if settings.useHEVC {
+            compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main_AutoLevel as String
+        } else {
+            compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
+            compression[AVVideoH264EntropyModeKey] = AVVideoH264EntropyModeCABAC
+        }
+
         let video = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoCodecKey: settings.useHEVC ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
             AVVideoScalingModeKey: AVVideoScalingModeResizeAspectFill,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: bitrate,
-                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-                AVVideoExpectedSourceFrameRateKey: settings.fps,
-                // Ключевой кадр раз в 2 секунды: качество быстро восстанавливается после рывков.
-                AVVideoMaxKeyFrameIntervalKey: max(settings.fps, 1) * 2,
-                // Без B-кадров кодировщик не копит задержку и не роняет кадры.
-                AVVideoAllowFrameReorderingKey: false,
-                AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC
-            ]
+            AVVideoCompressionPropertiesKey: compression
         ])
         video.expectsMediaDataInRealTime = true
 

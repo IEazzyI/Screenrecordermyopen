@@ -103,6 +103,8 @@ struct RecordingSettings: Codable, Equatable {
 
     var resolution: Resolution = .original
     var bitrateMbps: Int = 0
+    /// Кодек записи: HEVC даёт лучшее качество при том же битрейте, H.264 — самый совместимый.
+    var useHEVC: Bool = false
     var fps: Int = 60
     /// Целевая частота кадров после достройки (нейросеть RIFE, достройка всегда включена).
     var interpolationFPS: Int = 120
@@ -113,13 +115,14 @@ struct RecordingSettings: Codable, Equatable {
 
     // Старые файлы настроек не содержат новых полей, поэтому читаем каждое с запасным значением.
     private enum CodingKeys: String, CodingKey {
-        case resolution, bitrateMbps, fps, interpolationFPS, quality
+        case resolution, bitrateMbps, useHEVC, fps, interpolationFPS, quality
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         resolution = try c.decodeIfPresent(Resolution.self, forKey: .resolution) ?? .original
         bitrateMbps = try c.decodeIfPresent(Int.self, forKey: .bitrateMbps) ?? 0
+        useHEVC = try c.decodeIfPresent(Bool.self, forKey: .useHEVC) ?? false
         fps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? 60
         interpolationFPS = try c.decodeIfPresent(Int.self, forKey: .interpolationFPS) ?? 120
         quality = try c.decodeIfPresent(Quality.self, forKey: .quality) ?? .fast
@@ -129,6 +132,7 @@ struct RecordingSettings: Codable, Equatable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(resolution, forKey: .resolution)
         try c.encode(bitrateMbps, forKey: .bitrateMbps)
+        try c.encode(useHEVC, forKey: .useHEVC)
         try c.encode(fps, forKey: .fps)
         try c.encode(interpolationFPS, forKey: .interpolationFPS)
         try c.encode(quality, forKey: .quality)

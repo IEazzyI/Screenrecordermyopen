@@ -223,6 +223,14 @@ struct ContentView: View {
                 }
             }
             divider
+            HStack {
+                Label("Кодек HEVC (лучше качество)", systemImage: "sparkles.tv")
+                Spacer()
+                Toggle("", isOn: settings.useHEVC).labelsHidden()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            divider
             row("Частота записи", icon: "gauge.with.dots.needle.67percent") {
                 Picker("", selection: settings.fps) {
                     ForEach(RecordingSettings.fpsOptions, id: \.self) { Text("\($0) FPS").tag($0) }
