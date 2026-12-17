@@ -10,7 +10,7 @@ options:
 packages:
   RifeMetal:
     url: https://github.com/cinemore/rife-metal.git
-    from: 0.1.8
+    exactVersion: 0.1.8
 
 settings:
   base:
