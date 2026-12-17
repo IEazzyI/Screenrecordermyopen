@@ -151,6 +151,9 @@ struct RecordingSettings: Codable, Equatable {
         }
 
         #if canImport(UIKit)
+        if data == nil, !Bundle.main.bundlePath.hasSuffix(".appex") {
+            data = UserDefaults.standard.data(forKey: Self.pasteboardName)
+        }
         if data == nil {
             data = UIPasteboard(
                 name: UIPasteboard.Name(pasteboardName),
@@ -169,6 +172,9 @@ struct RecordingSettings: Codable, Equatable {
     func save() {
         guard let data = try? JSONEncoder().encode(self) else { return }
 
+        if !Bundle.main.bundlePath.hasSuffix(".appex") {
+            UserDefaults.standard.set(data, forKey: Self.pasteboardName)
+        }
         if let url = Shared.settingsURL {
             try? data.write(to: url, options: .atomic)
         }
@@ -187,4 +193,5 @@ struct RecordingSettings: Codable, Equatable {
 /// Что нужно сделать с записью после окончания. Хранится рядом с видео в виде .json.
 struct RecordingMeta: Codable {
     var targetFPS: Int
+    var quality: RecordingSettings.Quality? = nil
 }
