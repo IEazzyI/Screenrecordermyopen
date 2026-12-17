@@ -40,6 +40,7 @@ enum FrameInterpolator {
         source: URL,
         destination: URL,
         options: Options,
+        stage: @escaping (String) -> Void = { _ in },
         progress: @escaping (Double) -> Void
     ) async throws {
 
@@ -63,23 +64,30 @@ enum FrameInterpolator {
         try await renderVideo(
             asset: asset,
             destination: videoOnly,
-            targetFPS: max(options.targetFPS, 1),
+            targetFPS: min(max(options.targetFPS, 1), 120),
             quality: options.quality,
             previewSeconds: options.previewSeconds,
-            progress: progress
+            stage: stage,
+            progress: { progress($0 * 0.94) }
         )
 
+        try Task.checkCancellation()
+        stage("Завершаю файл…")
         if options.previewSeconds != nil {
             try? FileManager.default.removeItem(at: destination)
             try FileManager.default.moveItem(at: videoOnly, to: destination)
+            progress(1)
             return
         }
 
+        stage("Сохраняю звук и видео…")
         try await muxAudio(
             video: videoOnly,
             original: asset,
             destination: destination
         )
+        try Task.checkCancellation()
+        progress(1)
     }
 
     // MARK: - Формат исходника
@@ -127,6 +135,7 @@ enum FrameInterpolator {
         targetFPS: Int,
         quality: RecordingSettings.Quality,
         previewSeconds: Double?,
+        stage: @escaping (String) -> Void,
         progress: @escaping (Double) -> Void
     ) async throws {
 
@@ -143,7 +152,8 @@ enum FrameInterpolator {
         let sourceRate = try await track.load(.estimatedDataRate)
         let sourceRange = try await track.load(.timeRange)
 
-        let duration = max(min(sourceRange.duration.seconds, previewSeconds ?? .infinity), 0.001)
+        let duration = min(sourceRange.duration.seconds, previewSeconds ?? .infinity)
+        guard duration.isFinite, duration > 0 else { throw Failure.noVideo }
 
         let targetFrameCount = Int(
             ceil(duration * outputFPS)
@@ -163,12 +173,13 @@ enum FrameInterpolator {
             throw Failure.reader("Не удалось создать видеовыход.")
         }
 
+        readerOutput.alwaysCopiesSampleData = false
         reader.add(readerOutput)
 
         if let previewSeconds {
             reader.timeRange = CMTimeRange(
                 start: sourceRange.start,
-                duration: CMTime(seconds: previewSeconds, preferredTimescale: 600)
+                duration: CMTime(seconds: min(previewSeconds, duration), preferredTimescale: 600_000)
             )
         }
 
@@ -192,6 +203,13 @@ enum FrameInterpolator {
 
         var nextFrameIndex = 0
         var lastFrame: CVPixelBuffer?
+        var lastProgressUpdate: Double = 0
+        defer {
+            if reader.status == .reading { reader.cancelReading() }
+            if let writer, writer.status == .writing { writer.cancelWriting() }
+            // Preserve the interpolator until the last stream operation has finished.
+            withExtendedLifetime(interpolator) {}
+        }
 
         // Кадр номер index ровно в момент index / fps.
         func outputTime(_ index: Int) -> CMTime {
@@ -212,13 +230,14 @@ enum FrameInterpolator {
                 throw Failure.writer("Видеозапись не инициализирована.")
             }
 
+            let startWaiting = ProcessInfo.processInfo.systemUptime
+            try Task.checkCancellation()
             while !videoInput.isReadyForMoreMediaData {
-
-                if Task.isCancelled {
-                    throw CancellationError()
+                try Task.checkCancellation()
+                if ProcessInfo.processInfo.systemUptime - startWaiting > 30 {
+                    throw Failure.writer("Кодировщик не принимает кадры более 30 секунд.")
                 }
-
-                if writer.status == .failed {
+                if writer.status != .writing {
                     throw Failure.writer(
                         writer.error?.localizedDescription ?? "Ошибка кодировщика."
                     )
@@ -250,7 +269,7 @@ enum FrameInterpolator {
             let sampleTime =
                 CMSampleBufferGetPresentationTimeStamp(sample).seconds
 
-            lastFrame = frame
+            guard sampleTime.isFinite else { continue }
 
             // Первый кадр: создаём кодировщик и загружаем RIFE.
             if writer == nil {
@@ -258,12 +277,8 @@ enum FrameInterpolator {
                 let width = CVPixelBufferGetWidth(frame)
                 let height = CVPixelBufferGetHeight(frame)
 
-                let bitrate = Int(
-                    min(
-                        max(sourceRate * 2, 8_000_000),
-                        60_000_000
-                    )
-                )
+                let rate = sourceRate.isFinite ? Double(sourceRate) : 0
+                let bitrate = Int(min(max(max(rate * 1.5, Double(width * height) * outputFPS * 0.12), 8_000_000), 120_000_000))
 
                 let newWriter = try AVAssetWriter(
                     url: destination,
@@ -279,7 +294,8 @@ enum FrameInterpolator {
                         AVVideoCompressionPropertiesKey: [
                             AVVideoAverageBitRateKey: bitrate,
                             AVVideoExpectedSourceFrameRateKey: targetFPS,
-                            AVVideoMaxKeyFrameIntervalKey: targetFPS
+                            AVVideoMaxKeyFrameIntervalKey: targetFPS * 2,
+                            AVVideoAllowFrameReorderingKey: false
                         ]
                     ]
                 )
@@ -313,6 +329,11 @@ enum FrameInterpolator {
                 }
 
                 newWriter.startSession(atSourceTime: .zero)
+                writer = newWriter
+                videoInput = input
+                adaptor = pixelAdaptor
+                stage("Загружаю нейросеть RIFE…")
+                try Task.checkCancellation()
 
                 // Баланс качества и скорости.
                 let rife: RifeInterpolator
@@ -331,131 +352,82 @@ enum FrameInterpolator {
                 )
 
                 // Первый push только заполняет кэш модели.
-                _ = try rifeStream.push(
-                    frame,
-                    timesteps: []
-                )
-
-                writer = newWriter
-                videoInput = input
-                adaptor = pixelAdaptor
+                _ = try autoreleasepool { try rifeStream.push(frame, timesteps: []) }
+                try Task.checkCancellation()
                 interpolator = rife
                 stream = rifeStream
 
-                firstSourceTime = sampleTime
-                previousSourceTime = 0
-
-                try await append(
-                    frame,
-                    at: outputTime(0)
-                )
-
-                nextFrameIndex = 1
+                let sourceStart = sourceRange.start.seconds
+                firstSourceTime = sourceStart.isFinite ? sourceStart : sampleTime
+                previousSourceTime = max(0, sampleTime - (firstSourceTime ?? sampleTime))
+                lastFrame = frame
+                stage("Генерирую кадры…")
+                repeat {
+                    try await append(frame, at: outputTime(nextFrameIndex))
+                    nextFrameIndex += 1
+                } while nextFrameIndex < targetFrameCount && Double(nextFrameIndex) / outputFPS <= (previousSourceTime ?? 0)
 
                 continue
             }
 
             guard let origin = firstSourceTime,
                   let previousTime = previousSourceTime,
-                  let stream else {
-                continue
-            }
+                  let previousFrame = lastFrame,
+                  let stream else { continue }
 
             let currentTime = sampleTime - origin
             let gap = currentTime - previousTime
+            guard gap > 0 else { continue }
 
-            guard gap > 0 else {
-                continue
-            }
-
-            struct FrameTarget {
-                let index: Int
-                let timestep: Float?
-            }
-
-            var targets: [FrameTarget] = []
-            var timesteps: [Float] = []
-
-            // Собираем все временные точки между двумя исходными кадрами.
-            while nextFrameIndex < targetFrameCount {
-
-                let targetTime =
-                    Double(nextFrameIndex) / outputFPS
-
-                if targetTime > currentTime + 0.0000001 {
-                    break
+            // Long gaps are held, not expanded into huge GPU batches. For normal gaps,
+            // cap the generated surfaces (~112 MiB at most, independent of input duration).
+            // The stream advances once per source frame even if there are no targets.
+            let upperIndex = min(targetFrameCount - 1, Int(floor((min(currentTime, duration) + 0.0000001) * outputFPS)))
+            if gap > 0.30 {
+                _ = try autoreleasepool { try stream.push(frame, timesteps: []) }
+                while nextFrameIndex <= upperIndex {
+                    let atCurrent = abs(Double(nextFrameIndex) / outputFPS - currentTime) < 0.000001
+                    try await append(atCurrent ? frame : previousFrame, at: outputTime(nextFrameIndex))
+                    nextFrameIndex += 1
                 }
-
-                let fraction =
-                    (targetTime - previousTime) / gap
-
-                if fraction >= 0.99999 {
-
-                    // При совпадении используем настоящий исходный кадр.
-                    targets.append(
-                        FrameTarget(
-                            index: nextFrameIndex,
-                            timestep: nil
-                        )
-                    )
-
-                } else if fraction > 0 {
-
-                    let t = Float(fraction)
-
-                    targets.append(
-                        FrameTarget(
-                            index: nextFrameIndex,
-                            timestep: t
-                        )
-                    )
-
-                    timesteps.append(t)
+            } else {
+                let indices = nextFrameIndex <= upperIndex ? Array(nextFrameIndex...upperIndex) : []
+                let fractions = indices.map { min(max((Double($0) / outputFPS - previousTime) / gap, 0), 1) }
+                let needed = fractions.enumerated().filter { $0.element > 0.00001 && $0.element < 0.99999 }
+                let frameBytes = max(CVPixelBufferGetBytesPerRow(frame) * CVPixelBufferGetHeight(frame), 1)
+                let cap = max(1, min(8, (112 * 1024 * 1024) / frameBytes))
+                let selected = interpolationIndices(count: needed.count, limit: cap)
+                let times = selected.map { Float(needed[$0].element) }
+                let generated = try autoreleasepool { try stream.push(frame, timesteps: times) }
+                guard generated.count == times.count else {
+                    throw Failure.model("Модель вернула неверное число кадров.")
                 }
-
-                nextFrameIndex += 1
-            }
-
-            // RIFE вычисляет все необходимые промежуточные кадры.
-            // Порядок результатов совпадает с порядком timesteps.
-            let generated = try stream.push(
-                frame,
-                timesteps: timesteps
-            )
-
-            var generatedIndex = 0
-
-            for target in targets {
-
-                let outputFrame: CVPixelBuffer
-
-                if target.timestep == nil {
-                    outputFrame = frame
-                } else {
-                    guard generatedIndex < generated.count else {
-                        throw Failure.model(
-                            "Модель вернула недостаточно кадров."
-                        )
+                for (offset, index) in indices.enumerated() {
+                    let fraction = fractions[offset]
+                    var nearestFrame = fraction < 0.5 ? previousFrame : frame
+                    var nearestDistance = min(fraction, 1 - fraction)
+                    for (position, time) in times.enumerated() {
+                        let distance = abs(fraction - Double(time))
+                        if distance < nearestDistance {
+                            nearestDistance = distance
+                            nearestFrame = generated[position]
+                        }
                     }
-
-                    outputFrame = generated[generatedIndex]
-                    generatedIndex += 1
+                    try await append(nearestFrame, at: outputTime(index))
+                    nextFrameIndex = index + 1
                 }
-
-                try await append(
-                    outputFrame,
-                    at: outputTime(target.index)
-                )
             }
-
             previousSourceTime = currentTime
-
-            progress(
-                min(max(currentTime / duration, 0), 1)
-            )
+            lastFrame = frame
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastProgressUpdate >= 0.15 {
+                lastProgressUpdate = now
+                progress(min(max(currentTime / duration, 0), 1))
+            }
         }
 
-        if reader.status == .failed {
+        try Task.checkCancellation()
+        if reader.status != .completed {
             throw Failure.reader(
                 reader.error?.localizedDescription ?? "Ошибка чтения."
             )
@@ -479,10 +451,14 @@ enum FrameInterpolator {
         }
 
         progress(1)
-
+        stage("Завершаю видеодорожку…")
+        try Task.checkCancellation()
+        writer.endSession(atSourceTime: CMTime(seconds: duration, preferredTimescale: 600_000))
         videoInput.markAsFinished()
-
-        await writer.finishWriting()
+        await withTaskCancellationHandler(operation: {
+            await writer.finishWriting()
+        }, onCancel: { writer.cancelWriting() })
+        try Task.checkCancellation()
 
         guard writer.status == .completed else {
             throw Failure.writer(
@@ -535,7 +511,7 @@ enum FrameInterpolator {
             try await videoTrack.load(.preferredTransform)
 
         let sourceStart = sourceVideoRange.start
-        let sourceEnd = CMTimeRangeGetEnd(sourceVideoRange)
+        let sourceEnd = CMTimeMinimum(CMTimeRangeGetEnd(sourceVideoRange), CMTimeAdd(sourceStart, outputVideoRange.duration))
 
         for audioTrack in try await original.loadTracks(
             withMediaType: .audio
@@ -590,13 +566,13 @@ enum FrameInterpolator {
         session.outputFileType = .mp4
         session.shouldOptimizeForNetworkUse = true
 
-        await withCheckedContinuation {
-            (continuation: CheckedContinuation<Void, Never>) in
-
-            session.exportAsynchronously {
-                continuation.resume()
+        try Task.checkCancellation()
+        await withTaskCancellationHandler(operation: {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                session.exportAsynchronously { continuation.resume() }
             }
-        }
+        }, onCancel: { session.cancelExport() })
+        try Task.checkCancellation()
 
         guard session.status == .completed else {
             throw Failure.export(
