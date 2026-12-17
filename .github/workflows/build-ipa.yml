@@ -1,21 +1,29 @@
 name: Visual_screen_recorder
 on:
   push:
-    branches: [main]
+    branches: [main, 'vsr-stability-*']
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 jobs:
   build:
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
         run: brew install xcodegen ldid
+      - name: Verify toolchain and frame pacing
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swiftc Shared/FramePacer.swift Tests/main.swift -o "$RUNNER_TEMP/vsr-tests"
+          "$RUNNER_TEMP/vsr-tests"
       - name: Generate Xcode project
         run: xcodegen generate
       - name: Build (unsigned)
         run: |
+          set -euo pipefail
           xcodebuild \
             -skipPackagePluginValidation \
             -project ScreenRecorder.xcodeproj \
@@ -25,27 +33,53 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
-            build
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
       - name: Fake-sign with entitlements and package IPA
         run: |
+          set -euo pipefail
           APP=build/Build/Products/Release-iphoneos/ScreenRecorder.app
+          test -f "$APP/ScreenRecorder"
+          test -f "$APP/PlugIns/BroadcastExtension.appex/BroadcastExtension"
           ldid -SBroadcastExtension/BroadcastExtension.entitlements "$APP/PlugIns/BroadcastExtension.appex"
           ldid -SScreenRecorder/ScreenRecorder.entitlements "$APP"
-          mkdir Payload
+          mkdir -p Payload
           cp -R "$APP" Payload/
           zip -qr ScreenRecorder.ipa Payload
+          unzip -tq ScreenRecorder.ipa
       - uses: actions/upload-artifact@v4
         with:
           name: ScreenRecorder-ipa
           path: ScreenRecorder.ipa
-
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xcodebuild-log
+          path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ScreenRecorder-ipa
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           TAG="v1.0.${{ github.run_number }}"
           cp ScreenRecorder.ipa Visual-Screen-Recorder.ipa
-          gh release create "$TAG" Visual-Screen-Recorder.ipa \
-            --target "${{ github.sha }}" \
-            --title "Visual Screen Recorder $TAG" \
-            --notes "Неподписанный IPA: подпиши его в LSign. Сборка из коммита ${{ github.sha }}."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Visual-Screen-Recorder.ipa --clobber
+          else
+            gh release create "$TAG" Visual-Screen-Recorder.ipa \
+              --target "${{ github.sha }}" \
+              --title "Visual Screen Recorder $TAG" \
+              --notes "Неподписанный IPA: подпиши его в LSign. Сборка из коммита ${{ github.sha }}."
+          fi
