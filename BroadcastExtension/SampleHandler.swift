@@ -21,13 +21,20 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var appAudioInput: AVAssetWriterInput?
     private var micInput: AVAssetWriterInput?
     private var sessionStarted = false
-    private var lastVideoPTS: CMTime?
+    private var sessionStart: CMTime?
+    private var pacer = FramePacer(fps: 60)
+    private var diagnostics = CaptureDiagnostics(requestedFPS: 60)
+    private var stopped = false
     private var tempURL: URL?
     private var finalURL: URL?
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
+        stopped = false
         settings = RecordingSettings.load()
-        let name = "Recording-\(Self.timestamp()).mp4"
+        settings.fps = min(60, max(15, settings.fps))
+        pacer = FramePacer(fps: settings.fps)
+        diagnostics = CaptureDiagnostics(requestedFPS: settings.fps)
+        let name = "Recording-\(Self.timestamp())-\(UUID().uuidString.prefix(6)).mp4"
 
         if let temp = Shared.tempDirectory, let finalDir = Shared.recordingsDirectory {
             tempURL = temp.appendingPathComponent(name)
@@ -47,36 +54,50 @@ final class SampleHandler: RPBroadcastSampleHandler {
             _ = answered.wait(timeout: .now() + 20)
         }
         guard status == .authorized || status == .limited else {
-            finishBroadcastWithError(Self.failure(
-                "Нет доступа к «Фото» (статус \(status.rawValue)). Открой Настройки → Screen Recorder → Фото и разреши добавление, затем начни запись снова."
-            ))
+            failCapture("Нет доступа к «Фото» (статус \(status.rawValue)). Открой Настройки → Screen Recorder → Фото и разреши добавление, затем начни запись снова.")
             return
         }
         tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(name)
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
-        guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
+        guard !stopped, CMSampleBufferDataIsReady(sampleBuffer) else { return }
 
         switch sampleBufferType {
         case .video:
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
-            // Ограничение частоты кадров: пропускаем кадры, пришедшие слишком рано.
-            if let last = lastVideoPTS {
-                let minInterval = 0.85 / Double(max(settings.fps, 1))
-                if CMTimeGetSeconds(CMTimeSubtract(pts, last)) < minInterval { return }
+            diagnostics.received += 1
+            guard pacer.shouldAccept(pts.seconds) else {
+                diagnostics.pacedOut += 1
+                return
             }
-
-            if writer == nil, !setUpWriter(from: sampleBuffer) { return }
-            guard let writer, writer.status == .writing else { return }
+            if writer == nil, !setUpWriter(from: sampleBuffer) {
+                failCapture("Не удалось запустить кодировщик. Попробуй другое разрешение или кодек.")
+                return
+            }
+            guard let writer, writer.status == .writing else {
+                failCapture(writer?.error?.localizedDescription ?? "Кодировщик остановился.")
+                return
+            }
             if !sessionStarted {
                 writer.startSession(atSourceTime: pts)
+                sessionStart = pts
                 sessionStarted = true
             }
-            if let input = videoInput, input.isReadyForMoreMediaData {
-                input.append(sampleBuffer)
-                lastVideoPTS = pts
+            guard let input = videoInput, input.isReadyForMoreMediaData else {
+                diagnostics.busyDrops += 1
+                return
+            }
+            if input.append(sampleBuffer) {
+                diagnostics.written += 1
+                if diagnostics.firstPTS == nil { diagnostics.firstPTS = pts.seconds }
+                diagnostics.lastPTS = pts.seconds
+            } else {
+                diagnostics.appendFailures += 1
+                if writer.status == .failed {
+                    failCapture(writer.error?.localizedDescription ?? "Не удалось записать кадр.")
+                }
             }
         case .audioApp:
             appendAudio(sampleBuffer, to: appAudioInput)
@@ -90,14 +111,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
     override func broadcastFinished() {
         guard let writer, let tempURL else { return }
 
-        videoInput?.markAsFinished()
-        appAudioInput?.markAsFinished()
-        micInput?.markAsFinished()
-
         if writer.status == .writing {
+            videoInput?.markAsFinished()
+            appAudioInput?.markAsFinished()
+            micInput?.markAsFinished()
             let done = DispatchSemaphore(value: 0)
             writer.finishWriting { done.signal() }
-            done.wait()
+            guard done.wait(timeout: .now() + 20) == .success else {
+                writer.cancelWriting()
+                return
+            }
         }
 
         guard writer.status == .completed else {
@@ -109,8 +132,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
             let saved = DispatchSemaphore(value: 0)
             PHPhotoLibrary.shared().performChanges({
                 PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: tempURL)
-            }, completionHandler: { _, _ in
-                try? FileManager.default.removeItem(at: tempURL)
+            }, completionHandler: { success, error in
+                if success { try? FileManager.default.removeItem(at: tempURL) }
+                else { NSLog("VSR Фото: %@", error?.localizedDescription ?? "unknown") }
                 saved.signal()
             })
             _ = saved.wait(timeout: .now() + 25)
@@ -120,12 +144,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard let finalURL else { return }
 
         // Сначала метаданные, потом сам файл: приложение ищет только .mp4.
-        let meta = RecordingMeta(targetFPS: settings.interpolationFPS)
+        let meta = RecordingMeta(targetFPS: settings.interpolationFPS, quality: settings.quality)
+        let statsURL = finalURL.deletingPathExtension().appendingPathExtension("capture.json")
+        if let data = try? JSONEncoder().encode(diagnostics) {
+            try? data.write(to: statsURL, options: .atomic)
+        }
         let metaURL = finalURL.deletingPathExtension().appendingPathExtension("json")
         if let data = try? JSONEncoder().encode(meta) {
             try? data.write(to: metaURL, options: .atomic)
         }
-        try? FileManager.default.moveItem(at: tempURL, to: finalURL)
+        do { try FileManager.default.moveItem(at: tempURL, to: finalURL) }
+        catch { NSLog("VSR move: %@", error.localizedDescription) }
     }
 
     // MARK: - Writer
@@ -140,14 +169,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         // Авто-битрейт зависит от числа пикселей и частоты кадров: в быстрых сценах
         // низкого битрейта не хватает, и картинка «мылится».
-        let autoBitrate = min(max(Int(Double(width * height) * Double(max(settings.fps, 1)) * 0.2), 16_000_000), 80_000_000)
-        let bitrate = settings.bitrateMbps > 0 ? settings.bitrateMbps * 1_000_000 : autoBitrate
+        let bitsPerPixel = settings.useHEVC ? 0.18 : 0.24
+        let autoBitrate = min(max(Int(Double(width * height) * Double(settings.fps) * bitsPerPixel), 4_000_000), 100_000_000)
+        let bitrate = settings.bitrateMbps > 0 ? min(settings.bitrateMbps, 100) * 1_000_000 : autoBitrate
+        diagnostics.requestedBitrate = bitrate
+        diagnostics.codec = settings.useHEVC ? "HEVC" : "H.264"
 
         var compression: [String: Any] = [
             AVVideoAverageBitRateKey: bitrate,
             AVVideoExpectedSourceFrameRateKey: settings.fps,
-            // Ключевой кадр раз в 2 секунды: качество быстро восстанавливается после рывков.
-            AVVideoMaxKeyFrameIntervalKey: max(settings.fps, 1) * 2,
+            // Ограничение GOP и по кадрам, и по времени для VFR.
+            AVVideoMaxKeyFrameIntervalKey: settings.fps * 2,
+            AVVideoMaxKeyFrameIntervalDurationKey: 2.0,
             // Без B-кадров кодировщик не копит задержку и не роняет кадры.
             AVVideoAllowFrameReorderingKey: false
         ]
@@ -173,16 +206,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let mic = AVAssetWriterInput(mediaType: .audio, outputSettings: Self.audioSettings(channels: 1))
         mic.expectsMediaDataInRealTime = true
 
-        for input in [video, appAudio, mic] where writer.canAdd(input) {
-            writer.add(input)
-        }
-
+        guard writer.canAdd(video) else { return false }
+        writer.add(video)
+        if writer.canAdd(appAudio) { writer.add(appAudio); self.appAudioInput = appAudio }
+        if writer.canAdd(mic) { writer.add(mic); self.micInput = mic }
         guard writer.startWriting() else { return false }
-
         self.writer = writer
         self.videoInput = video
-        self.appAudioInput = appAudio
-        self.micInput = mic
         return true
     }
 
@@ -197,9 +227,19 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     private func appendAudio(_ sampleBuffer: CMSampleBuffer, to input: AVAssetWriterInput?) {
-        guard sessionStarted, writer?.status == .writing,
-              let input, input.isReadyForMoreMediaData else { return }
-        input.append(sampleBuffer)
+        guard sessionStarted, writer?.status == .writing, let sessionStart,
+              CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), sessionStart) >= 0,
+              let input, input.isReadyForMoreMediaData else {
+            diagnostics.audioDrops += 1
+            return
+        }
+        if !input.append(sampleBuffer) { diagnostics.audioDrops += 1 }
+    }
+
+    private func failCapture(_ message: String) {
+        guard !stopped else { return }
+        stopped = true
+        finishBroadcastWithError(Self.failure(message))
     }
 
     private static func audioSettings(channels: Int) -> [String: Any] {
