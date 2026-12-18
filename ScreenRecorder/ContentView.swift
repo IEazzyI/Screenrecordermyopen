@@ -136,8 +136,10 @@ struct ContentView: View {
             if phase == .active {
                 Task {
                     await subscription.refresh()
-                    store.refresh()
+                    store.enteredForeground()
                 }
+            } else if phase == .background {
+                store.enteredBackground()
             }
         }
     }
@@ -363,7 +365,7 @@ struct ContentView: View {
                     ForEach(RecordingSettings.Quality.allCases) { Text($0.title).tag($0) }
                 }
             }
-            Text("Достраивает кадры до выбранной частоты. После записи это происходит само, а здесь можно запустить для любого видео. Скорость обработки зависит от вашего устройства. Держи приложение открытым: в фоне iOS не даёт использовать видеокарту.")
+            Text("Достраивает кадры до выбранной частоты. После записи это происходит само, а здесь можно запустить для любого видео. Скорость обработки зависит от вашего устройства. При сворачивании обработка приостанавливается; при возвращении задание запускается заново. Оригинал сохраняется.")
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.55))
                 .padding(14)
@@ -466,6 +468,8 @@ private struct PlayerSheet: View {
     @EnvironmentObject private var store: RecordingStore
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
+    @State private var diagnostic: String?
+    @State private var checking = false
 
     var body: some View {
         NavigationStack {
@@ -474,6 +478,22 @@ private struct PlayerSheet: View {
                     VideoPlayer(player: player)
                 } else {
                     ProgressView()
+                }
+                Button(checking ? "Проверяю видео…" : "Диагностика FPS и битрейта") {
+                    checking = true
+                    Task {
+                        defer { checking = false }
+                        do { diagnostic = try await store.diagnostics(for: recording) }
+                        catch { diagnostic = error.localizedDescription }
+                    }
+                }
+                .disabled(checking)
+                .padding(.vertical, 8)
+                if let diagnostic {
+                    ScrollView {
+                        Text(diagnostic).font(.caption.monospaced()).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                    }
+                    .frame(maxHeight: 230)
                 }
             }
             .navigationTitle(recording.name)
@@ -623,6 +643,7 @@ private struct BeforeAfterSheet: View {
     @State private var after: AVPlayer?
     @State private var failure: String?
     @State private var observers: [NSObjectProtocol] = []
+    @State private var previewURL: URL?
 
     var body: some View {
         NavigationStack {
@@ -653,6 +674,7 @@ private struct BeforeAfterSheet: View {
         .onDisappear {
             before?.pause(); after?.pause()
             observers.forEach { NotificationCenter.default.removeObserver($0) }
+            if let previewURL { try? FileManager.default.removeItem(at: previewURL) }
         }
     }
 
@@ -668,6 +690,8 @@ private struct BeforeAfterSheet: View {
     private func prepare() async {
         do {
             let url = try await store.preview(recording, fps: fps)
+            if Task.isCancelled { try? FileManager.default.removeItem(at: url); return }
+            previewURL = url
             let a = AVPlayer(url: recording.url)
             let b = AVPlayer(url: url)
             a.currentItem?.forwardPlaybackEndTime = CMTime(seconds: 3, preferredTimescale: 600)

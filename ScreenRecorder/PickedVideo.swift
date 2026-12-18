@@ -9,8 +9,10 @@ struct PickedVideo: Transferable {
         FileRepresentation(contentType: .movie) { video in
             SentTransferredFile(video.url)
         } importing: { received in
+            let ext = received.file.pathExtension.lowercased()
+            let safeExt = ["mp4", "mov", "m4v"].contains(ext) ? ext : "mov"
             let destination = FileManager.default.temporaryDirectory
-                .appendingPathComponent("picked-\(UUID().uuidString).mov")
+                .appendingPathComponent("picked-\(UUID().uuidString).\(safeExt)")
             try FileManager.default.copyItem(at: received.file, to: destination)
             return PickedVideo(url: destination)
         }
