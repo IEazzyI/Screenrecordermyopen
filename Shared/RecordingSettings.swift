@@ -86,12 +86,13 @@ struct RecordingSettings: Codable, Equatable {
         let bitrateMbps: Int
         let fps: Int
         let interpolationFPS: Int
+        var useHEVC = false
     }
 
     static let presets: [Preset] = [
         Preset(id: "game", title: "Игра 60 FPS", resolution: .original, bitrateMbps: 0, fps: 60, interpolationFPS: 120),
         Preset(id: "light", title: "Лёгкий файл", resolution: .p720, bitrateMbps: 6, fps: 30, interpolationFPS: 60),
-        Preset(id: "max", title: "Макс. качество", resolution: .original, bitrateMbps: 40, fps: 60, interpolationFPS: 120)
+        Preset(id: "max", title: "Макс. качество", resolution: .original, bitrateMbps: 60, fps: 60, interpolationFPS: 120, useHEVC: true)
     ]
 
     mutating func apply(_ preset: Preset) {
@@ -99,6 +100,7 @@ struct RecordingSettings: Codable, Equatable {
         bitrateMbps = preset.bitrateMbps
         fps = preset.fps
         interpolationFPS = preset.interpolationFPS
+        useHEVC = preset.useHEVC
     }
 
     var resolution: Resolution = .original
